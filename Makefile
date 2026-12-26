@@ -1,0 +1,29 @@
+.POSIX:
+CC = clang
+CFLAGS = -O2
+WARN = -std=c11 -Wall -Wextra -Wpedantic -Wshadow
+LDLIBS = -lcurl -ljson-c
+PREFIX = /usr/local
+
+all: ymtui
+
+.c.o:
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $<
+
+main.o engine.o test.o: engine.h
+
+ymtui: main.o engine.o
+	$(CC) $(LDFLAGS) -o $@ main.o engine.o $(LDLIBS)
+
+test_engine: test.o engine.o
+	$(CC) $(LDFLAGS) -o $@ test.o engine.o $(LDLIBS)
+
+check: test_engine
+	./test_engine
+
+install: ymtui
+	mkdir -p "$(DESTDIR)$(PREFIX)/bin"
+	cp ymtui "$(DESTDIR)$(PREFIX)/bin/ymtui"
+
+clean:
+	rm -f ymtui test_engine main.o engine.o test.o

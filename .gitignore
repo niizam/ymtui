@@ -1,0 +1,3 @@
+*.o
+/ymtui
+/test_engine
