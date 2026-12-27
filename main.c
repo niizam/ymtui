@@ -1,5 +1,7 @@
 #define _XOPEN_SOURCE 700
 #include "engine.h"
+#include "mpris.h"
+#include "playback.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <locale.h>
@@ -27,7 +29,6 @@ static char query[QUERY], draft[QUERY], notice[256];
 static int rows, cols, page;
 static struct termios original;
 static volatile sig_atomic_t stop, resize, suspend_ui;
-static pid_t opener;
 static void handle(int s) {
   if (s == SIGWINCH || s == SIGCONT)
     resize = 1;
@@ -222,7 +223,7 @@ static void draw(void) {
   style(RESET);
   printf("  ");
   field(editing ? "Enter search   Esc cancel   ^U clear"
-                : "Enter open   s save/remove   Tab switch",
+                : "Enter play/download   s save/remove   Tab switch",
         cols - 3);
   line(rows);
   style(DIM);
@@ -243,27 +244,11 @@ static void search(void) {
   start_search(query, &songs);
 }
 static void open_song(Track *t) {
-  if (opener > 0) {
-    strcpy(notice, "Waiting for browser launcher");
-    return;
-  }
-  char url[80];
-  snprintf(url, sizeof url, WATCH "%s", t->id);
-  opener = fork();
-  if (opener == 0) {
-    if (!freopen("/dev/null", "r", stdin) ||
-        !freopen("/dev/null", "w", stdout) ||
-        !freopen("/dev/null", "w", stderr))
-      _exit(126);
-#ifdef __APPLE__
-    execlp("open", "open", url, (char *)NULL);
-#else
-    execlp("xdg-open", "xdg-open", url, (char *)NULL);
-#endif
-    _exit(127);
-  }
-  strcpy(notice,
-         opener < 0 ? "Cannot start launcher" : "Opening in YouTube Music...");
+  if (playback_start(t)) {
+    mpris_set_track(t);
+    strcpy(notice, "Resolving audio stream...");
+  } else
+    strcpy(notice, "Cannot start audio worker");
 }
 enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN };
 static int key(void) {
@@ -418,16 +403,12 @@ static int interactive(void) {
         return 1;
       dirty = true;
     }
-    if (opener > 0) {
-      int status;
-      if (waitpid(opener, &status, WNOHANG) > 0) {
-        opener = 0;
-        strcpy(notice, WIFEXITED(status) && !WEXITSTATUS(status)
-                           ? "Sent to browser"
-                           : "Browser launch failed");
-        dirty = true;
-      }
+    if (playback_poll(notice, sizeof notice)) {
+      if (!playback_active())
+        mpris_stop();
+      dirty = true;
     }
+    mpris_poll();
     if (dirty || resize) {
       resize = 0;
       draw();
@@ -453,6 +434,8 @@ static int interactive(void) {
     }
   }
   restore();
+  playback_stop();
+  mpris_close();
   return 0;
 }
 static int list(void) {
@@ -497,6 +480,7 @@ int main(int argc, char **argv) {
   }
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
     return 1;
+  mpris_init();
   int rc = batch ? list() : interactive();
   cancel_search();
   curl_global_cleanup();

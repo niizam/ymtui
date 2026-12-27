@@ -2,7 +2,7 @@
 CC = clang
 CFLAGS = -O2
 WARN = -std=c11 -Wall -Wextra -Wpedantic -Wshadow
-LDLIBS = -lcurl -ljson-c
+LDLIBS = -lcurl -ljson-c -lsystemd
 PREFIX = /usr/local
 
 all: ymtui
@@ -10,10 +10,10 @@ all: ymtui
 .c.o:
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $<
 
-main.o engine.o test.o: engine.h
+main.o engine.o playback.o mpris.o test.o: engine.h
 
-ymtui: main.o engine.o
-	$(CC) $(LDFLAGS) -o $@ main.o engine.o $(LDLIBS)
+ymtui: main.o engine.o playback.o mpris.o
+	$(CC) $(LDFLAGS) -o $@ main.o engine.o playback.o mpris.o $(LDLIBS)
 
 test_engine: test.o engine.o
 	$(CC) $(LDFLAGS) -o $@ test.o engine.o $(LDLIBS)
@@ -26,4 +26,4 @@ install: ymtui
 	cp ymtui "$(DESTDIR)$(PREFIX)/bin/ymtui"
 
 clean:
-	rm -f ymtui test_engine main.o engine.o test.o
+	rm -f ymtui test_engine main.o engine.o playback.o mpris.o test.o
