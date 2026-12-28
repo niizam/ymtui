@@ -9,7 +9,7 @@ the service's reason.
 ## Build and run
 
 Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer, json-c,
-libsystemd, libopus and SDL2 with their development headers. Clang is
+libopus and SDL2 with their development headers. Clang is
 the default. The interface uses termios and ANSI escape sequences directly.
 Use a UTF-8 locale and a terminal at least 42 columns wide and 10 rows tall.
 
@@ -28,6 +28,11 @@ Override `CC`, `CPPFLAGS`, `CFLAGS`, or `LDFLAGS` on the make command line
 as needed. Run `bmake clean` before changing compilers or flags.
 
 Linux sessions with a user D-Bus expose `org.mpris.MediaPlayer2.ymtui`.
+ymtui speaks the D-Bus wire protocol directly over a Unix socket. It
+uses `DBUS_SESSION_BUS_ADDRESS` (filesystem or abstract Unix sockets),
+falling back to the user runtime directory when the address is unset.
+No systemd or D-Bus library is required. Without a session bus the
+terminal controls still work.
 Desktop players can pause, resume, stop, seek and adjust the volume.
 Metadata includes the title, artist, album, duration and the largest
 available thumbnail URL in `mpris:artUrl`. Files without artwork use
@@ -47,7 +52,19 @@ Press `d` on a result to review its destination and Enter to save it.
 Saving runs independently of playback. Saving the playing track reuses
 the completed temporary download. The final file appears only after
 the WebM index has been checked. Existing files are preserved. Quitting
-cancels any unfinished save. Press `l` to refresh the library.
+cancels any unfinished save. Opening Local refreshes the library.
+
+## Search and automatic playback
+
+Press Enter on a search result to play it and the remaining results in
+order. The queue keeps that search's order even when you browse Local,
+move the cursor or start another search. The highlight follows playback
+when you leave it on the playing song. Playback stops at the last result,
+on a playback error or when you stop it manually. Starting a track from
+Saved or Local replaces the queue and plays only that track.
+
+Press `l` to open Local and `l` again to return to Songs. Each view keeps
+its selection. Tab opens Saved and returns to the previous view.
 
 ## Keys
 
@@ -57,7 +74,7 @@ With no initial query, ymtui starts in the search field.
 | --- | --- |
 | / | Start a fresh query |
 | Enter | Submit the query or play the highlighted song |
-| l | List local downloads |
+| l | Switch between local downloads and search results |
 | Space | Pause or resume |
 | Left, Right or `<`, `>` | Seek back or forward 10 seconds |
 | `-`, `+` | Adjust volume by 5 percentage points (default 80%) |
@@ -70,7 +87,7 @@ With no initial query, ymtui starts in the search field.
 | Page Up, Page Down | Move by one screen |
 | g, G | Jump to first or last |
 | s | Save or remove the highlighted song |
-| Tab | Switch between results and saved songs |
+| Tab | Open Saved or return to the previous view |
 | q | Quit while browsing |
 | Ctrl-C | Quit from either mode |
 

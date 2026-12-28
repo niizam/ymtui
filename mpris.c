@@ -1,164 +1,265 @@
 
 #include "mpris.h"
+#include "bus.h"
 #include "playback.h"
-#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <systemd/sd-bus.h>
+
 #define PATH "/org/mpris/MediaPlayer2"
 #define ROOT "org.mpris.MediaPlayer2"
 #define PLAYER ROOT ".Player"
-#define CHANGED SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE
-#define CONST SD_BUS_VTABLE_PROPERTY_CONST
-static sd_bus *bus;
+#define PROPS "org.freedesktop.DBus.Properties"
+#define ERROR "org.freedesktop.DBus.Error."
 static Track current;
 static Player last;
-static bool changed;
+static bool changed, ready;
 static void track_path(char path[80]) {
   snprintf(path, 80, PATH "/track/t%s", current.id);
   for (char *p = path; *p; p++)
     if (*p == '-')
       *p = '_';
 }
-static int metadata(sd_bus_message *r) {
-  int rc = sd_bus_message_open_container(r, 'a', "{sv}");
-  if (rc < 0)
-    return rc;
+static void strings(Message *m, const char *text) {
+  size_t a = begin_array(m, 4);
+  if (text)
+    put_text(m, text);
+  end_array(m, a);
+}
+static void metadata(Message *m) {
+  size_t a = begin_array(m, 8);
   if (*current.id) {
+    char path[80], art[96];
+    track_path(path);
+    snprintf(art, sizeof art, "https://i.ytimg.com/vi/%s/hqdefault.jpg",
+             current.id);
+    put_key(m, "mpris:trackid", "o");
+    put_text(m, path);
+    put_key(m, "mpris:length", "x");
+    put64(m, (uint64_t)player.total * 1000);
+    put_key(m, "xesam:title", "s");
+    put_text(m, current.title);
+    put_key(m, "xesam:artist", "as");
+    strings(m, current.artists);
+    put_key(m, "xesam:album", "s");
+    put_text(m, current.album);
+    put_key(m, "mpris:artUrl", "s");
+    put_text(m, *current.thumbnail ? current.thumbnail : art);
+  }
+  end_array(m, a);
+}
+typedef struct {
+  const char *name, *type;
+} Property;
+static const Property root_props[] = {{"Identity", "s"},
+                                      {"CanQuit", "b"},
+                                      {"CanRaise", "b"},
+                                      {"HasTrackList", "b"},
+                                      {"SupportedUriSchemes", "as"},
+                                      {"SupportedMimeTypes", "as"},
+                                      {NULL, NULL}};
+static const Property player_props[] = {
+    {"PlaybackStatus", "s"}, {"Metadata", "a{sv}"}, {"CanGoNext", "b"},
+    {"CanGoPrevious", "b"},  {"CanPlay", "b"},      {"CanPause", "b"},
+    {"CanSeek", "b"},        {"CanControl", "b"},   {"Position", "x"},
+    {"Volume", "d"},         {NULL, NULL}};
+static const Property *properties(const char *iface) {
+  if (!strcmp(iface, PLAYER))
+    return player_props;
+  if (!strcmp(iface, ROOT))
+    return root_props;
+  return NULL;
+}
+static void value(Message *m, const char *name) {
+  if (!strcmp(name, "Identity"))
+    put_text(m, "ymtui");
+  else if (!strcmp(name, "PlaybackStatus"))
+    put_text(m, !*current.id    ? "Stopped"
+                : player.paused ? "Paused"
+                                : "Playing");
+  else if (!strcmp(name, "Metadata"))
+    metadata(m);
+  else if (!strcmp(name, "Position"))
+    put64(m, (uint64_t)player.ms * 1000);
+  else if (!strcmp(name, "Volume")) {
+    double v = player.volume / 100.0;
+    uint64_t bits;
+    memcpy(&bits, &v, sizeof bits);
+    put64(m, bits);
+  } else if (!strcmp(name, "SupportedMimeTypes"))
+    strings(m, "audio/webm");
+  else if (!strcmp(name, "SupportedUriSchemes"))
+    strings(m, NULL);
+  else
+    put32(m, !strcmp(name, "CanControl") ||
+                 (*current.id &&
+                  (!strcmp(name, "CanPlay") || !strcmp(name, "CanPause") ||
+                   !strcmp(name, "CanSeek"))));
+}
+static void dictionary(Message *m, const Property *p, bool changes) {
+  size_t a = begin_array(m, 8);
+  for (; p->name; p++) {
+    if (changes) {
+      if (!strcmp(p->name, "Position"))
+        continue;
+      if (!changed && strcmp(p->name, "PlaybackStatus") &&
+          strcmp(p->name, "Volume"))
+        continue;
+    }
+    put_key(m, p->name, p->type);
+    value(m, p->name);
+  }
+  end_array(m, a);
+}
+static void introspect(Call *c) {
+  char xml[8192];
+  snprintf(xml, sizeof xml,
+           "<node><interface name='org.freedesktop.DBus.Introspectable'>"
+           "<method name='Introspect'><arg direction='out' "
+           "type='s'/></method></interface>"
+           "<interface name='" PROPS "'>"
+           "<method name='Get'><arg type='s'/><arg type='s'/><arg type='v' "
+           "direction='out'/></method>"
+           "<method name='GetAll'><arg type='s'/><arg type='a{sv}' "
+           "direction='out'/></method>"
+           "<method name='Set'><arg type='s'/><arg type='s'/><arg "
+           "type='v'/></method>"
+           "<signal name='PropertiesChanged'><arg type='s'/><arg "
+           "type='a{sv}'/><arg type='as'/></signal></interface>");
+  for (int i = 0; i < 2; i++) {
+    const char *iface = i ? PLAYER : ROOT;
+    strcat(xml, "<interface name='");
+    strcat(xml, iface);
+    strcat(xml, "'>");
+    if (i)
+      strcat(xml, "<method name='Play'/><method name='Pause'/><method "
+                  "name='PlayPause'/><method name='Stop'/>"
+                  "<method name='Seek'><arg type='x'/></method><method "
+                  "name='SetPosition'><arg type='o'/><arg type='x'/></method>"
+                  "<signal name='Seeked'><arg type='x'/></signal>");
+    for (const Property *p = properties(iface); p->name; p++) {
+      size_t len = strlen(xml);
+      snprintf(xml + len, sizeof xml - len,
+               "<property name='%s' type='%s' access='%s'/>", p->name, p->type,
+               !strcmp(p->name, "Volume") ? "readwrite" : "read");
+    }
+    strcat(xml, "</interface>");
+  }
+  strcat(xml, "</node>");
+  Message m = {0};
+  put_text(&m, xml);
+  bus_reply(c, "s", &m);
+}
+static bool valid(Reader *r) { return !r->bad && r->at == r->n; }
+static void property_call(Call *c) {
+  Reader *r = &c->body;
+  const char *iface = read_text(r);
+  const Property *p = properties(iface);
+  if (!p) {
+    bus_error(c, ERROR "UnknownInterface");
+    return;
+  }
+  Message m = {0};
+  if (!strcmp(c->member, "GetAll") && !strcmp(c->sig, "s") && valid(r)) {
+    dictionary(&m, p, false);
+    bus_reply(c, "a{sv}", &m);
+    return;
+  }
+  const char *name = read_text(r);
+  while (p->name && strcmp(p->name, name))
+    p++;
+  if (!p->name) {
+    bus_error(c, ERROR "UnknownProperty");
+    return;
+  }
+  if (!strcmp(c->member, "Get") && !strcmp(c->sig, "ss") && valid(r)) {
+    put_sig(&m, p->type);
+    value(&m, name);
+    bus_reply(c, "v", &m);
+    return;
+  }
+  if (!strcmp(c->member, "Set") && !strcmp(c->sig, "ssv")) {
+    if (strcmp(name, "Volume")) {
+      bus_error(c, ERROR "PropertyReadOnly");
+      return;
+    }
+    if (!strcmp(read_sig(r), "d")) {
+      uint64_t bits = read64(r);
+      double v;
+      memcpy(&v, &bits, sizeof v);
+      if (valid(r) && v >= 0) {
+        playback_volume(v >= 1 ? 100 : (int)(v * 100 + 0.5));
+        bus_reply(c, "", NULL);
+        return;
+      }
+    }
+  }
+  bus_error(c, ERROR "InvalidArgs");
+}
+static void dispatch(Call *c) {
+  if (strcmp(c->path, PATH)) {
+    bus_error(c, ERROR "UnknownObject");
+    return;
+  }
+  const char *name = c->member;
+  if (!strcmp(c->interface, PROPS)) {
+    property_call(c);
+    return;
+  }
+  if (!strcmp(c->interface, "org.freedesktop.DBus.Introspectable") &&
+      !strcmp(name, "Introspect")) {
+    introspect(c);
+    return;
+  }
+  if (!strcmp(c->interface, "org.freedesktop.DBus.Peer") &&
+      !strcmp(name, "Ping")) {
+    bus_reply(c, "", NULL);
+    return;
+  }
+  if (strcmp(c->interface, PLAYER)) {
+    bus_error(c, ERROR "UnknownInterface");
+    return;
+  }
+  if (!strcmp(name, "Seek") || !strcmp(name, "SetPosition")) {
+    bool relative = !strcmp(name, "Seek");
+    if (strcmp(c->sig, relative ? "x" : "ox")) {
+      bus_error(c, ERROR "InvalidArgs");
+      return;
+    }
     char path[80];
     track_path(path);
-#define ITEM(key, type, ...)                                                   \
-  do {                                                                         \
-    rc = sd_bus_message_append(r, "{sv}", key, type, __VA_ARGS__);             \
-    if (rc < 0)                                                                \
-      return rc;                                                               \
-  } while (0)
-    ITEM("mpris:trackid", "o", path);
-    ITEM("mpris:length", "x", (int64_t)player.total * 1000);
-    ITEM("xesam:title", "s", current.title);
-    ITEM("xesam:artist", "as", 1, current.artists);
-    ITEM("xesam:album", "s", current.album);
-    if (*current.thumbnail)
-      ITEM("mpris:artUrl", "s", current.thumbnail);
-    else {
-      char art[96];
-      snprintf(art, sizeof art, "https://i.ytimg.com/vi/%s/hqdefault.jpg",
-               current.id);
-      ITEM("mpris:artUrl", "s", art);
+    bool match = relative || !strcmp(path, read_text(&c->body));
+    int64_t ms = (int64_t)read64(&c->body) / 1000;
+    if (!valid(&c->body)) {
+      bus_error(c, ERROR "InvalidArgs");
+      return;
     }
-#undef ITEM
-  }
-  return sd_bus_message_close_container(r);
-}
-static int property(sd_bus *b, const char *path, const char *iface,
-                    const char *name, sd_bus_message *r, void *data,
-                    sd_bus_error *err) {
-  (void)b;
-  (void)path;
-  (void)iface;
-  (void)data;
-  (void)err;
-  if (!strcmp(name, "Identity"))
-    return sd_bus_message_append(r, "s", "ymtui");
-  if (!strcmp(name, "PlaybackStatus"))
-    return sd_bus_message_append(r, "s",
-                                 !*current.id    ? "Stopped"
-                                 : player.paused ? "Paused"
-                                                 : "Playing");
-  if (!strcmp(name, "Metadata"))
-    return metadata(r);
-  if (!strcmp(name, "Position"))
-    return sd_bus_message_append(r, "x", (int64_t)player.ms * 1000);
-  if (!strcmp(name, "Volume"))
-    return sd_bus_message_append(r, "d", player.volume / 100.0);
-  bool enabled =
-      !strcmp(name, "CanControl") ||
-      (*current.id && (!strcmp(name, "CanPlay") || !strcmp(name, "CanPause") ||
-                       !strcmp(name, "CanSeek")));
-  return sd_bus_message_append(r, "b", enabled);
-}
-static int volume(sd_bus *b, const char *path, const char *iface,
-                  const char *name, sd_bus_message *m, void *data,
-                  sd_bus_error *err) {
-  (void)b;
-  (void)path;
-  (void)iface;
-  (void)name;
-  (void)data;
-  (void)err;
-  double v;
-  int rc = sd_bus_message_read(m, "d", &v);
-  if (rc < 0)
-    return rc;
-  playback_volume(!(v > 0) ? 0 : v >= 1 ? 100 : (int)(v * 100 + 0.5));
-  return 1;
-}
-static int command(sd_bus_message *m, void *data, sd_bus_error *err) {
-  (void)data;
-  (void)err;
-  const char *name = sd_bus_message_get_member(m);
-  if (!strcmp(name, "Stop")) {
+    if (relative)
+      ms += player.ms;
+    if (match && *current.id && (relative || (ms >= 0 && ms <= player.total))) {
+      playback_seek(ms < 0 ? 0 : ms > player.total ? player.total : (int)ms);
+      Message m = {0};
+      put64(&m, (uint64_t)player.ms * 1000);
+      bus_signal(PATH, PLAYER, "Seeked", "x", &m);
+    }
+  } else if (*c->sig || c->body.n) {
+    bus_error(c, ERROR "InvalidArgs");
+    return;
+  } else if (!strcmp(name, "Stop")) {
     playback_stop();
     mpris_stop();
-  } else if (!strcmp(name, "Seek") || !strcmp(name, "SetPosition")) {
-    int64_t us, ms;
-    if (!strcmp(name, "Seek")) {
-      if (sd_bus_message_read(m, "x", &us) < 0)
-        return -EINVAL;
-      ms = player.ms + us / 1000;
-    } else {
-      const char *id;
-      char path[80];
-      track_path(path);
-      if (sd_bus_message_read(m, "ox", &id, &us) < 0)
-        return -EINVAL;
-      if (strcmp(id, path))
-        return sd_bus_reply_method_return(m, "");
-      ms = us / 1000;
-    }
-    playback_seek(ms < 0 ? 0 : ms > player.total ? player.total : (int)ms);
-    sd_bus_emit_signal(bus, PATH, PLAYER, "Seeked", "x",
-                       (int64_t)player.ms * 1000);
-  } else
-    playback_pause(!strcmp(name, "PlayPause") ? !player.paused
-                                              : !strcmp(name, "Pause"));
-  return sd_bus_reply_method_return(m, "");
-}
-#define PROP(n, t, f) SD_BUS_PROPERTY(n, t, property, 0, f)
-#define METHOD(n, t)                                                           \
-  SD_BUS_METHOD(n, t, "", command, SD_BUS_VTABLE_UNPRIVILEGED)
-static const sd_bus_vtable root[] = {
-    SD_BUS_VTABLE_START(0),           PROP("Identity", "s", CONST),
-    PROP("CanQuit", "b", CONST),      PROP("CanRaise", "b", CONST),
-    PROP("HasTrackList", "b", CONST), SD_BUS_VTABLE_END};
-static const sd_bus_vtable controls[] = {
-    SD_BUS_VTABLE_START(0),
-    PROP("PlaybackStatus", "s", CHANGED),
-    PROP("Metadata", "a{sv}", CHANGED),
-    PROP("CanGoNext", "b", CONST),
-    PROP("CanGoPrevious", "b", CONST),
-    PROP("CanPlay", "b", CHANGED),
-    PROP("CanPause", "b", CHANGED),
-    PROP("CanSeek", "b", CHANGED),
-    PROP("CanControl", "b", CONST),
-    PROP("Position", "x", 0),
-    SD_BUS_WRITABLE_PROPERTY("Volume", "d", property, volume, 0, CHANGED),
-    METHOD("Play", ""),
-    METHOD("Pause", ""),
-    METHOD("PlayPause", ""),
-    METHOD("Stop", ""),
-    METHOD("Seek", "x"),
-    METHOD("SetPosition", "ox"),
-    SD_BUS_SIGNAL("Seeked", "x", 0),
-    SD_BUS_VTABLE_END};
-void mpris_init(void) {
-  if (sd_bus_open_user(&bus) < 0)
+    changed = true;
+  } else if (!strcmp(name, "PlayPause"))
+    playback_pause(!player.paused);
+  else if (!strcmp(name, "Play") || !strcmp(name, "Pause"))
+    playback_pause(!strcmp(name, "Pause"));
+  else {
+    bus_error(c, ERROR "UnknownMethod");
     return;
-  if (sd_bus_add_object_vtable(bus, NULL, PATH, ROOT, root, NULL) < 0 ||
-      sd_bus_add_object_vtable(bus, NULL, PATH, PLAYER, controls, NULL) < 0 ||
-      sd_bus_request_name(bus, ROOT ".ymtui", 0) < 0)
-    mpris_close();
+  }
+  bus_reply(c, "", NULL);
 }
+void mpris_init(void) { bus_open(); }
+void mpris_close(void) { bus_close(); }
 void mpris_set_track(const Track *track) {
   if (strcmp(track->id, current.id) ||
       strcmp(track->thumbnail, current.thumbnail)) {
@@ -173,19 +274,20 @@ void mpris_stop(void) {
   }
 }
 bool mpris_poll(void) {
-  if (!bus)
-    return false;
-  while (sd_bus_process(bus, NULL) > 0) {
+  bool connected = bus_poll(dispatch);
+  if (connected && !ready)
+    changed = true;
+  ready = connected;
+  bool dirty =
+      changed || last.paused != player.paused || last.volume != player.volume;
+  if (ready && dirty) {
+    Message m = {0};
+    put_text(&m, PLAYER);
+    dictionary(&m, player_props, true);
+    strings(&m, NULL);
+    bus_signal(PATH, PROPS, "PropertiesChanged", "sa{sv}as", &m);
   }
-  bool dirty = changed || last.paused != player.paused ||
-               last.volume != player.volume || last.ms != player.ms;
-  if (changed || last.paused != player.paused || last.volume != player.volume)
-    sd_bus_emit_properties_changed(bus, PATH, PLAYER, "PlaybackStatus",
-                                   "Metadata", "Volume", "CanPlay", "CanPause",
-                                   "CanSeek", NULL);
   last = player;
   changed = false;
-  sd_bus_flush(bus);
   return dirty;
 }
-void mpris_close(void) { bus = sd_bus_flush_close_unref(bus); }

@@ -23,9 +23,12 @@
 #define BOLD "\033[1m"
 #define SELECT "\033[1;97;48;5;24m"
 #define QUERY 512
-static Results songs, saved;
-static size_t pos[2];
-static bool library, editing, plain, local;
+static Results songs, saved, downloads, queue;
+enum View { SONGS, SAVED, LOCAL };
+static enum View tab, before_saved;
+static size_t pos[3], queued;
+static unsigned generation, queue_generation;
+static bool editing, plain, start_local;
 static bool dialog;
 static Track choice;
 static char target[PATH_MAX];
@@ -101,7 +104,19 @@ static void field(const char *s, int width) {
   while (width-- > 0)
     putchar(' ');
 }
-static Results *view(void) { return library ? &saved : &songs; }
+static Results *view(void) {
+  return tab == LOCAL ? &downloads : tab == SAVED ? &saved : &songs;
+}
+static void toggle_local(void) {
+  if (tab == LOCAL) {
+    tab = SONGS;
+    return;
+  }
+  tab = LOCAL;
+  playback_library(&downloads);
+  if (pos[LOCAL] >= downloads.count)
+    pos[LOCAL] = downloads.count ? downloads.count - 1 : 0;
+}
 static size_t index_saved(const Track *t) {
   for (size_t i = 0; i < saved.count; i++)
     if (!strcmp(saved.tracks[i].id, t->id))
@@ -123,20 +138,24 @@ static void draw(void) {
     return;
   }
   Results *v = view();
-  size_t cur = pos[library], top = cur / (size_t)page * page;
+  size_t cur = pos[tab], top = cur / (size_t)page * page;
   line(1);
   style(RED);
-  printf("  ymtui   ");
-  style(library ? DIM : BOLD);
-  printf("%c %s %zu   ", library ? ' ' : '>', local ? "Local" : "Songs",
-         songs.count);
-  style(library ? BOLD : DIM);
-  printf("%c Saved %zu", library ? '>' : ' ', saved.count);
+  printf(" ymtui  ");
+  style(tab == SONGS ? BOLD : DIM);
+  printf("%cSongs %zu  ", tab == SONGS ? '>' : ' ', songs.count);
+  style(tab == SAVED ? BOLD : DIM);
+  printf("%cSaved %zu  ", tab == SAVED ? '>' : ' ', saved.count);
+  style(tab == LOCAL ? BOLD : DIM);
+  printf("%cLocal", tab == LOCAL ? '>' : ' ');
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
-  const char *s = editing ? draft : local ? "Local downloads" : query;
+  const char *s = editing        ? draft
+                  : tab == LOCAL ? "Local downloads"
+                  : tab == SAVED ? "Saved songs"
+                                 : query;
   if (!*s && !editing) {
     style(DIM);
     s = "Search songs and artists";
@@ -175,8 +194,8 @@ static void draw(void) {
       if (i == 0) {
         style(DIM);
         printf("  ");
-        field(library        ? "Press s on a song to save it."
-              : local        ? "No downloads found in YMTUI_LIBRARY"
+        field(tab == SAVED   ? "Press s on a song to save it."
+              : tab == LOCAL ? "No downloads found in YMTUI_LIBRARY"
               : searching()  ? "Searching YouTube Music..."
               : *songs.error ? songs.error
               : *query       ? "No songs found. Try another search."
@@ -256,7 +275,9 @@ static void draw(void) {
   style(RESET);
   printf("  ");
   field(editing ? "Enter search   Esc cancel   ^U clear"
-                : "Enter play  d download  l local  s save  Tab saved  x stop",
+        : tab == LOCAL
+            ? "Enter play  l search results  s save  Tab saved  x stop"
+            : "Enter play  d download  l local  s save  Tab saved  x stop",
         cols - 3);
   line(rows);
   style(DIM);
@@ -296,17 +317,35 @@ static void draw(void) {
   fflush(stdout);
 }
 static void search(void) {
-  local = false;
-  pos[0] = 0;
-  library = editing = false;
+  tab = SONGS;
+  generation++;
+  pos[SONGS] = 0;
+  editing = false;
   start_search(query, &songs);
 }
-static void open_song(Track *t) {
+static void open_song(const Track *t) {
   mpris_stop();
   if (playback_start(t)) {
     strcpy(notice, "Looking for audio...");
   } else
     strcpy(notice, "Cannot start audio worker");
+}
+// Keep the order at play time even while another search replaces the view.
+static void play_selection(void) {
+  queue.count = 0;
+  if (tab == SONGS) {
+    queue = songs;
+    queued = pos[SONGS];
+    queue_generation = generation;
+  }
+  open_song(&view()->tracks[pos[tab]]);
+}
+static void advance(void) {
+  if (!queue.count || queued + 1 >= queue.count)
+    return;
+  if (queue_generation == generation && pos[SONGS] == queued)
+    pos[SONGS]++;
+  open_song(&queue.tracks[++queued]);
 }
 enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN };
 static int key(void) {
@@ -382,7 +421,7 @@ static void input(int c) {
     return;
   }
   Results *v = view();
-  size_t *i = &pos[library];
+  size_t *i = &pos[tab];
   switch (c) {
   case 'd':
     if (download_active())
@@ -420,11 +459,7 @@ static void input(int c) {
     playback_volume(player.volume - 5);
     break;
   case 'l':
-    cancel_search();
-    library = false;
-    local = true;
-    pos[0] = 0;
-    playback_library(&songs);
+    toggle_local();
     break;
   case 'x':
     playback_stop();
@@ -439,7 +474,12 @@ static void input(int c) {
     *draft = 0;
     break;
   case 9:
-    library = !library;
+    if (tab == SAVED)
+      tab = before_saved;
+    else {
+      before_saved = tab;
+      tab = SAVED;
+    }
     break;
   case 'g':
   case HOME:
@@ -470,7 +510,7 @@ static void input(int c) {
   case 13:
   case 10:
     if (v->count)
-      open_song(&v->tracks[*i]);
+      play_selection();
     break;
   case 's':
     if (!v->count)
@@ -481,8 +521,8 @@ static void input(int c) {
       saved.count--;
       memmove(saved.tracks + j, saved.tracks + j + 1,
               (saved.count - j) * sizeof *t);
-      if (pos[1] && pos[1] >= saved.count)
-        pos[1]--;
+      if (pos[SAVED] && pos[SAVED] >= saved.count)
+        pos[SAVED]--;
       strcpy(notice, "Removed from saved");
     } else if (saved.count < LIMIT) {
       saved.tracks[saved.count++] = *t;
@@ -510,8 +550,8 @@ static int interactive(void) {
   mpris_init();
   if (songs.count)
     open_song(&songs.tracks[0]);
-  else if (local)
-    input('l');
+  else if (start_local)
+    toggle_local();
   else if (*query)
     search();
   else
@@ -525,11 +565,14 @@ static int interactive(void) {
         break;
       dirty = true;
     }
-    if (playback_poll(notice, sizeof notice)) {
+    bool finished = false;
+    if (playback_poll(notice, sizeof notice, &finished)) {
       if (playback_current())
         mpris_set_track(playback_current());
       else if (!playback_active())
         mpris_stop();
+      if (finished)
+        advance();
       dirty = true;
     }
     if (mpris_poll())
@@ -620,8 +663,8 @@ int main(int argc, char **argv) {
   }
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
     return 1;
-  local = argc == 2 && !strcmp(argv[1], "--local");
-  if (local)
+  start_local = argc == 2 && !strcmp(argv[1], "--local");
+  if (start_local)
     *query = 0;
   int rc = batch ? list() : interactive();
   cancel_search();

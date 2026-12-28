@@ -571,7 +571,7 @@ void playback_volume(int volume) {
   if (!audio.pid || control('V', volume))
     player.volume = volume;
 }
-static bool poll_job(Job *job, char *message, size_t size) {
+static bool poll_job(Job *job, char *message, size_t size, bool *finished) {
   if (!job->pid)
     return false;
   bool save = job == &download, changed = false;
@@ -621,8 +621,10 @@ static bool poll_job(Job *job, char *message, size_t size) {
         reported = true;
       }
       download_cancel();
-    } else
+    } else {
+      *finished = ok && !reported;
       playback_stop();
+    }
     if (!reported)
       snprintf(message, size, "%s",
                save ? (ok ? "Saved to library" : "Download failed")
@@ -631,7 +633,8 @@ static bool poll_job(Job *job, char *message, size_t size) {
   }
   return changed;
 }
-bool playback_poll(char *message, size_t size) {
-  bool changed = poll_job(&audio, message, size);
-  return poll_job(&download, message, size) || changed;
+bool playback_poll(char *message, size_t size, bool *finished) {
+  *finished = false;
+  bool changed = poll_job(&audio, message, size, finished);
+  return poll_job(&download, message, size, finished) || changed;
 }
