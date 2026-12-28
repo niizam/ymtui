@@ -16,11 +16,13 @@ static int property(sd_bus *b, const char *path, const char *interface,
   if (!strcmp(property, "Identity"))
     return sd_bus_message_append(reply, "s", "ymtui");
   if (!strcmp(property, "CanQuit") || !strcmp(property, "CanRaise") ||
-      !strcmp(property, "CanSetFullscreen"))
+      !strcmp(property, "CanSetFullscreen") ||
+      !strcmp(property, "HasTrackList") || !strcmp(property, "CanGoNext") ||
+      !strcmp(property, "CanGoPrevious"))
     return sd_bus_message_append(reply, "b", 0);
   if (!strcmp(property, "CanControl") || !strcmp(property, "CanPlay") ||
       !strcmp(property, "CanPause") || !strcmp(property, "CanSeek"))
-    return sd_bus_message_append(reply, "b", 1);
+    return sd_bus_message_append(reply, "b", 0);
   if (!strcmp(property, "PlaybackStatus"))
     return sd_bus_message_append(reply, "s", playing ? "Playing" : "Stopped");
   if (!strcmp(property, "Metadata")) {
@@ -63,8 +65,10 @@ static const sd_bus_vtable root_vtable[] = {
     SD_BUS_VTABLE_END};
 static const sd_bus_vtable player_vtable[] = {
     SD_BUS_VTABLE_START(0),
-    SD_BUS_PROPERTY("PlaybackStatus", "s", property, 0, 0),
-    SD_BUS_PROPERTY("Metadata", "a{sv}", property, 0, 0),
+    SD_BUS_PROPERTY("PlaybackStatus", "s", property, 0,
+                    SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
+    SD_BUS_PROPERTY("Metadata", "a{sv}", property, 0,
+                    SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE),
     SD_BUS_PROPERTY("CanGoNext", "b", property, 0,
                     SD_BUS_VTABLE_PROPERTY_CONST),
     SD_BUS_PROPERTY("CanGoPrevious", "b", property, 0,
@@ -110,7 +114,8 @@ void mpris_stop(void) {
 }
 void mpris_poll(void) {
   if (bus) {
-    sd_bus_process(bus, NULL);
+    while (sd_bus_process(bus, NULL) > 0) {
+    }
     sd_bus_flush(bus);
   }
 }

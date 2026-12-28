@@ -5,6 +5,8 @@
 #include <stdbool.h>
 
 bool playback_start(const Track *track);
+void playback_library(Results *tracks);
+const Track *playback_current(void);
 void playback_stop(void);
 bool playback_active(void);
 /* Reads worker updates. Returns true when the screen should be redrawn. */

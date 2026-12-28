@@ -24,7 +24,7 @@
 #define QUERY 512
 static Results songs, saved;
 static size_t pos[2];
-static bool library, editing, plain;
+static bool library, editing, plain, local;
 static char query[QUERY], draft[QUERY], notice[256];
 static int rows, cols, page;
 static struct termios original;
@@ -124,14 +124,15 @@ static void draw(void) {
   style(RED);
   printf("  ymtui   ");
   style(library ? DIM : BOLD);
-  printf("%c Songs %zu   ", library ? ' ' : '>', songs.count);
+  printf("%c %s %zu   ", library ? ' ' : '>', local ? "Local" : "Songs",
+         songs.count);
   style(library ? BOLD : DIM);
   printf("%c Saved %zu", library ? '>' : ' ', saved.count);
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
-  const char *s = editing ? draft : query;
+  const char *s = editing ? draft : local ? "Local downloads" : query;
   if (!*s && !editing) {
     style(DIM);
     s = "Search songs and artists";
@@ -171,6 +172,7 @@ static void draw(void) {
         style(DIM);
         printf("  ");
         field(library        ? "Press s on a song to save it."
+              : local        ? "No downloads found in YMTUI_LIBRARY"
               : searching()  ? "Searching YouTube Music..."
               : *songs.error ? songs.error
               : *query       ? "No songs found. Try another search."
@@ -223,7 +225,7 @@ static void draw(void) {
   style(RESET);
   printf("  ");
   field(editing ? "Enter search   Esc cancel   ^U clear"
-                : "Enter play/download   s save/remove   Tab switch",
+                : "Enter play  x stop  l local  s save  Tab",
         cols - 3);
   line(rows);
   style(DIM);
@@ -239,14 +241,15 @@ static void draw(void) {
   fflush(stdout);
 }
 static void search(void) {
+  local = false;
   pos[0] = 0;
   library = editing = false;
   start_search(query, &songs);
 }
 static void open_song(Track *t) {
+  mpris_stop();
   if (playback_start(t)) {
-    mpris_set_track(t);
-    strcpy(notice, "Resolving audio stream...");
+    strcpy(notice, "Looking for audio...");
   } else
     strcpy(notice, "Cannot start audio worker");
 }
@@ -314,6 +317,18 @@ static void input(int c) {
   Results *v = view();
   size_t *i = &pos[library];
   switch (c) {
+  case 'l':
+    cancel_search();
+    library = false;
+    local = true;
+    pos[0] = 0;
+    playback_library(&songs);
+    break;
+  case 'x':
+    playback_stop();
+    mpris_stop();
+    strcpy(notice, "Stopped");
+    break;
   case 'q':
     stop = 1;
     break;
@@ -390,7 +405,10 @@ static int interactive(void) {
   if (enter())
     return 1;
   bool dirty = true;
-  if (*query)
+  mpris_init();
+  if (local)
+    input('l');
+  else if (*query)
     search();
   else
     editing = true;
@@ -404,7 +422,9 @@ static int interactive(void) {
       dirty = true;
     }
     if (playback_poll(notice, sizeof notice)) {
-      if (!playback_active())
+      if (playback_current())
+        mpris_set_track(playback_current());
+      else if (!playback_active())
         mpris_stop();
       dirty = true;
     }
@@ -462,7 +482,8 @@ int main(int argc, char **argv) {
   plain = getenv("NO_COLOR") != NULL;
   bool batch = argc > 1 && !strcmp(argv[1], "--list");
   if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
-    puts("Usage: ymtui [QUERY ...]\n       ymtui --list QUERY ...");
+    puts("Usage: ymtui [QUERY ...]\n       ymtui --list QUERY ...\n       "
+         "ymtui --local");
     return 0;
   }
   for (int i = batch ? 2 : 1; i < argc; i++) {
@@ -480,7 +501,9 @@ int main(int argc, char **argv) {
   }
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
     return 1;
-  mpris_init();
+  local = argc == 2 && !strcmp(argv[1], "--local");
+  if (local)
+    *query = 0;
   int rc = batch ? list() : interactive();
   cancel_search();
   curl_global_cleanup();

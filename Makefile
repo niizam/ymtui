@@ -11,6 +11,8 @@ all: ymtui
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $<
 
 main.o engine.o playback.o mpris.o test.o: engine.h
+main.o playback.o: playback.h
+main.o mpris.o: mpris.h
 
 ymtui: main.o engine.o playback.o mpris.o
 	$(CC) $(LDFLAGS) -o $@ main.o engine.o playback.o mpris.o $(LDLIBS)
