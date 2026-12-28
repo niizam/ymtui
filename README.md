@@ -8,8 +8,8 @@ the service's reason.
 
 ## Build and run
 
-Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer, json-c and
-libsystemd with their development headers, plus ffplay at runtime. Clang is
+Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer, json-c,
+libsystemd, libopus and SDL2 with their development headers. Clang is
 the default. The interface uses termios and ANSI escape sequences directly.
 Use a UTF-8 locale and a terminal at least 42 columns wide and 10 rows tall.
 
@@ -27,17 +27,27 @@ your local bin directory, run `bmake install PREFIX="$HOME/.local"`.
 Override `CC`, `CPPFLAGS`, `CFLAGS`, or `LDFLAGS` on the make command line
 as needed. Run `bmake clean` before changing compilers or flags.
 
-Linux sessions with a user DBus expose the current song through
-`org.mpris.MediaPlayer2.ymtui`, including title, artist, album and playback
-state. Set `NO_COLOR=1` for monochrome display.
+Linux sessions with a user D-Bus expose `org.mpris.MediaPlayer2.ymtui`.
+Desktop players can pause, resume, stop, seek and adjust the volume.
+Metadata includes the title, artist, album, duration and the largest
+available thumbnail URL in `mpris:artUrl`. Files without artwork use
+the video ID for a default YouTube thumbnail URL. Your desktop decides whether
+to fetch and display the artwork. Set `NO_COLOR=1` for monochrome display.
 
-## Existing ytengine downloads
+## Downloads
 
 `--local` opens the first 50 matching files in
 `~/Downloads/ytengine/downloads` without contacting YouTube. Set
 `YMTUI_LIBRARY` to use a different directory. The player matches by
 the 11-character video ID in filenames like `Artist - Title [video_id123].webm`.
-It also recognizes local MP3 and M4A files. The library is read-only.
+The native decoder supports mono and stereo Opus in WebM with one packet
+per block, as used by YouTube. MP3 and M4A files are skipped.
+
+Press `d` on a result to review its destination and Enter to save it.
+Saving runs independently of playback. Saving the playing track reuses
+the completed temporary download. The final file appears only after
+the WebM index has been checked. Existing files are preserved. Quitting
+cancels any unfinished save. Press `l` to refresh the library.
 
 ## Keys
 
@@ -48,7 +58,12 @@ With no initial query, ymtui starts in the search field.
 | / | Start a fresh query |
 | Enter | Submit the query or play the highlighted song |
 | l | List local downloads |
-| x | Stop playback or cancel a download |
+| Space | Pause or resume |
+| Left, Right or `<`, `>` | Seek back or forward 10 seconds |
+| `-`, `+` | Adjust volume by 5 percentage points (default 80%) |
+| x | Stop playback or cancel its initial download |
+| d | Open the download dialog. Enter saves and Esc cancels |
+| D | Cancel a background save |
 | Esc | Cancel editing |
 | Backspace, Ctrl-U | Delete one character or clear the query |
 | j, k or arrows | Move down or up |
@@ -77,12 +92,15 @@ standard error and return status 1.
   session for the watch page and player request. It uses the same public
   web key and visionOS client profile as ytengine. It runs without Python
   or yt-dlp and cannot play tracks requiring sign-in.
-- `--video VIDEO_ID` starts playback directly using an 11-character ID.
-  This mode displays the ID as the title. Search results retain their
-  title, artist and album. Both modes check the local library first.
-- ymtui selects an Opus audio stream from the player response, downloads it to
-  a temporary file, and passes that file to ffplay. It does not implement a
-  general media decoder or format conversion layer.
+- `--video VIDEO_ID` starts playback using an 11-character ID and obtains
+  online metadata from the player response when available. Local library
+  entries use the filename for metadata.
+- The player downloads the entire selected Opus stream before playback.
+  With a known size it requests 4 MiB ranges. HTTP 403 on a range causes a
+  restart from byte zero using the original URL. Unknown sizes use a
+  single request. The worker indexes WebM packets, decodes them with
+  libopus at 48 kHz and queues stereo PCM to SDL2. Seeking decodes up to
+  the target from an earlier packet to restore decoder state.
 - The web client's search endpoint is unofficial. Changes to the client
   version, song filter or response structure may require updating `engine.c`
   or `playback.c`.

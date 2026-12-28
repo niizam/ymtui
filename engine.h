@@ -7,6 +7,7 @@
 #define WATCH "https://music.youtube.com/watch?v="
 typedef struct {
   char id[12], title[512], artists[512], album[512], duration[24];
+  char thumbnail[2048];
 } Track;
 typedef struct {
   Track tracks[LIMIT];

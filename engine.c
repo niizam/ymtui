@@ -47,6 +47,14 @@ static void parse_track(Results *out, Json *row) {
       return;
   Track *t = &out->tracks[out->count++];
   strcpy(t->id, id);
+  Json *thumbs = get(
+      get(get(get(row, "thumbnail"), "musicThumbnailRenderer"), "thumbnail"),
+      "thumbnails");
+  if (length(thumbs)) {
+    const char *url = str(at(thumbs, length(thumbs) - 1), "url");
+    if (!strncmp(url, "https://", 8) && strlen(url) < sizeof t->thumbnail)
+      strcpy(t->thumbnail, url);
+  }
   append(t->title, sizeof t->title, str(first, "text"));
   Json *parts = runs(cols, 1);
   unsigned group = 0;

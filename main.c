@@ -4,6 +4,7 @@
 #include "playback.h"
 #include <curl/curl.h>
 #include <errno.h>
+#include <limits.h>
 #include <locale.h>
 #include <poll.h>
 #include <signal.h>
@@ -25,6 +26,9 @@
 static Results songs, saved;
 static size_t pos[2];
 static bool library, editing, plain, local;
+static bool dialog;
+static Track choice;
+static char target[PATH_MAX];
 static char query[QUERY], draft[QUERY], notice[256];
 static int rows, cols, page;
 static struct termios original;
@@ -109,7 +113,7 @@ static void draw(void) {
   ioctl(1, TIOCGWINSZ, &ws);
   rows = ws.ws_row ? ws.ws_row : 24;
   cols = ws.ws_col ? ws.ws_col : 80;
-  page = rows - 8;
+  page = rows - 9;
   fputs("\033[?25l\033[H", stdout);
   if (cols < 42 || rows < 10) {
     page = 1;
@@ -198,7 +202,7 @@ static void draw(void) {
     field(t->duration, 9);
   }
   Track *t = v->count ? &v->tracks[cur] : NULL;
-  line(rows - 4);
+  line(rows - 5);
   style(BOLD);
   if (t) {
     char detail[1100];
@@ -207,13 +211,40 @@ static void draw(void) {
     printf("  ");
     field(detail, cols - 3);
   }
-  line(rows - 3);
+  line(rows - 4);
   style(DIM);
-  if (t) {
+  const Track *current = playback_current();
+  if (current) {
+    char now[1100];
+    snprintf(now, sizeof now, "%s   %s  /  %s",
+             player.paused ? "Paused" : "Playing", current->title,
+             current->artists);
+    style(BOLD);
+    printf("  ");
+    field(now, cols - 3);
+  } else if (t) {
     printf("  ");
     printf("%s", cols >= 48 ? WATCH : "Video ID  ");
     printf("%s", t->id);
   }
+  line(rows - 3);
+  if (current) {
+    int sec = player.ms / 1000, total = player.total / 1000;
+    char info[80];
+    int n = snprintf(info, sizeof info, "  %d:%02d / %d:%02d   Vol %d%%  ",
+                     sec / 60, sec % 60, total / 60, total % 60, player.volume);
+    printf("%s", info);
+    int width = cols - n - 2;
+    int filled =
+        player.total ? (int)((long long)width * player.ms / player.total) : 0;
+    style(RED);
+    for (int k = 0; k < filled; k++)
+      putchar('=');
+    style(DIM);
+    for (int k = filled; k < width; k++)
+      putchar('-');
+  } else
+    printf("  Volume %d%%", player.volume);
   line(rows - 2);
   style(RED);
   if (*notice) {
@@ -225,14 +256,38 @@ static void draw(void) {
   style(RESET);
   printf("  ");
   field(editing ? "Enter search   Esc cancel   ^U clear"
-                : "Enter play  x stop  l local  s save  Tab",
+                : "Enter play  d download  l local  s save  Tab saved  x stop",
         cols - 3);
   line(rows);
   style(DIM);
   printf("  ");
-  field(editing ? "Backspace delete   ^C quit"
-                : "/ search   j/k move   g/G ends   q quit",
-        cols - 3);
+  if (editing)
+    field("Backspace delete   ^C quit", cols - 3);
+  else {
+    field(cols >= 66
+              ? "Space pause   <-/-> seek 10s   +/- volume   / search   q quit"
+              : "Space pause  <> seek  +/- vol  / find  q",
+          cols - 3);
+  }
+  if (dialog) {
+    int w = cols - 6 < 82 ? cols - 6 : 82;
+    int margin = (cols - w) / 2;
+    const char *lines[] = {"Download Opus / WebM",
+                           choice.title,
+                           choice.artists,
+                           "Save to",
+                           target,
+                           "Enter save    Esc cancel",
+                           ""};
+    for (int j = 0; j < 7; j++) {
+      printf("\033[%d;%dH", (rows - 7) / 2 + 1 + j, margin + 1);
+      style(SELECT);
+      printf("  ");
+      field(lines[j], w - 4);
+      printf("  ");
+      style(RESET);
+    }
+  }
   style(RESET);
   if (editing) {
     printf("\033[2;%dH", 5 + used);
@@ -275,6 +330,10 @@ static int key(void) {
       return UP;
     if (c == 'B')
       return DOWN;
+    if (c == 'C')
+      return '>';
+    if (c == 'D')
+      return '<';
     if (c == 'H')
       return HOME;
     if (c == 'F')
@@ -290,6 +349,14 @@ static int key(void) {
 }
 static void input(int c) {
   *notice = 0;
+  if (dialog) {
+    if (c == 13 || c == 10 || c == 'y') {
+      download_start(&choice, notice, sizeof notice);
+      dialog = false;
+    } else if (c == 27 || c == 'n' || c == 'q')
+      dialog = false;
+    return;
+  }
   if (editing) {
     size_t n = strlen(draft);
     if (c == 27)
@@ -317,6 +384,41 @@ static void input(int c) {
   Results *v = view();
   size_t *i = &pos[library];
   switch (c) {
+  case 'd':
+    if (download_active())
+      strcpy(notice, "Download active - press D to cancel");
+    else if (v->count) {
+      choice = v->tracks[*i];
+      const Track *now = playback_current();
+      if (now && !strcmp(now->id, choice.id))
+        choice = *now;
+      dialog = download_path(&choice, target, sizeof target);
+      if (!dialog)
+        strcpy(notice, "Invalid library path");
+    }
+    break;
+  case 'D':
+    if (download_active()) {
+      download_cancel();
+      strcpy(notice, "Download cancelled");
+    }
+    break;
+  case ' ':
+    playback_pause(!player.paused);
+    break;
+  case '<':
+    playback_seek(player.ms - 10000);
+    break;
+  case '>':
+    playback_seek(player.ms + 10000);
+    break;
+  case '+':
+  case '=':
+    playback_volume(player.volume + 5);
+    break;
+  case '-':
+    playback_volume(player.volume - 5);
+    break;
   case 'l':
     cancel_search();
     library = false;
@@ -420,7 +522,7 @@ static int interactive(void) {
       restore();
       raise(SIGSTOP);
       if (enter())
-        return 1;
+        break;
       dirty = true;
     }
     if (playback_poll(notice, sizeof notice)) {
@@ -430,7 +532,8 @@ static int interactive(void) {
         mpris_stop();
       dirty = true;
     }
-    mpris_poll();
+    if (mpris_poll())
+      dirty = true;
     if (dirty || resize) {
       resize = 0;
       draw();
@@ -443,7 +546,7 @@ static int interactive(void) {
         dirty = true;
     } else {
       struct pollfd f = {0, POLLIN, 0};
-      ready = poll(&f, 1, 250);
+      ready = poll(&f, 1, 80);
       if (ready < 0 && errno != EINTR)
         break;
     }
@@ -456,6 +559,7 @@ static int interactive(void) {
     }
   }
   restore();
+  download_cancel();
   playback_stop();
   mpris_close();
   return 0;

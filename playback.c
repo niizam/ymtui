@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,25 +19,30 @@ typedef struct {
   char *data;
   size_t size;
 } Buffer;
-static pid_t worker = -1;
-static int updates = -1;
+static long long expected;
+static Track details;
+Player player = {.volume = 80};
 static Track selected;
-static bool playing, failed;
+static bool playing;
 const Track *playback_current(void) { return playing ? &selected : NULL; }
 
-// The engine keeps the YouTube ID in brackets, even for translated titles.
-static bool scan(Results *list, const char *id, char *path) {
-  if (!list && !id)
-    return false;
-  char dir[PATH_MAX];
+static const char *library_dir(void) {
+  static char dir[PATH_MAX];
   const char *base = getenv("YMTUI_LIBRARY");
   if (!base || !*base) {
     const char *home = getenv("HOME");
     if (!home || snprintf(dir, sizeof dir, "%s/Downloads/ytengine/downloads",
                           home) >= (int)sizeof dir)
-      return false;
+      return NULL;
     base = dir;
   }
+  return base;
+}
+// The engine keeps the YouTube ID in brackets, even for translated titles.
+static bool scan(Results *list, const char *id, char *path) {
+  const char *base = library_dir();
+  if (!base || (!list && !id))
+    return false;
   DIR *d = opendir(base);
   if (!d)
     return false;
@@ -49,9 +55,8 @@ static bool scan(Results *list, const char *id, char *path) {
   struct dirent *entry;
   while ((entry = readdir(d))) {
     const char *name = entry->d_name, *ext = strrchr(name, '.');
-    if (!ext ||
-        (strcmp(ext, ".webm") && strcmp(ext, ".m4a") && strcmp(ext, ".mp3")) ||
-        ext - name < 14 || ext[-13] != '[' || ext[-1] != ']')
+    if (!ext || strcmp(ext, ".webm") || ext - name < 14 || ext[-13] != '[' ||
+        ext[-1] != ']')
       continue;
     Track t = {0};
     memcpy(t.id, ext - 12, 11);
@@ -129,6 +134,21 @@ static char *find_url(const char *data, char error[192]) {
     goto done;
   }
   strcpy(error, "No direct Opus/WebM audio available");
+  struct json_object *video = json_object_object_get(root, "videoDetails");
+  struct json_object *thumbs = json_object_object_get(
+      json_object_object_get(video, "thumbnail"), "thumbnails");
+  snprintf(details.title, sizeof details.title, "%s",
+           json_string(video, "title"));
+  snprintf(details.artists, sizeof details.artists, "%s",
+           json_string(video, "author"));
+  if (json_object_is_type(thumbs, json_type_array) &&
+      json_object_array_length(thumbs)) {
+    const char *art = json_string(
+        json_object_array_get_idx(thumbs, json_object_array_length(thumbs) - 1),
+        "url");
+    if (!strncmp(art, "https://", 8) && strlen(art) < sizeof details.thumbnail)
+      strcpy(details.thumbnail, art);
+  }
   if (!json_object_object_get_ex(root, "streamingData", &streaming) ||
       !json_object_object_get_ex(streaming, "adaptiveFormats", &formats) ||
       !json_object_is_type(formats, json_type_array))
@@ -143,6 +163,10 @@ static char *find_url(const char *data, char error[192]) {
         !strncmp(url, "https://", 8) && rate > best) {
       free(result);
       result = strdup(url);
+      expected = json_object_get_int64(
+          json_object_object_get(format, "contentLength"));
+      if (expected < 0)
+        expected = 0;
       best = rate;
     }
   }
@@ -258,157 +282,356 @@ static int player_url(const char *id, char **url, char error[192]) {
   json_object_put(body);
   return *url ? 0 : -1;
 }
+
+typedef struct {
+  int fd, last;
+  long long base;
+} Progress;
 static int progress(void *opaque, curl_off_t total, curl_off_t now,
                     curl_off_t a, curl_off_t b) {
   (void)a;
   (void)b;
-  static int last = -1;
-  if (total > 0 && now <= total) {
-    int value = (int)(100.0 * now / total);
-    if (value != last)
-      dprintf(*(int *)opaque, "Downloading %d%%\n", value);
-    last = value;
+  Progress *p = opaque;
+  long long length = expected ? expected : total;
+  if (length > 0 && now <= length - p->base) {
+    int value = (int)(100.0 * (now + p->base) / length);
+    if (value != p->last) {
+      dprintf(p->fd, "Downloading %d%%\n", value);
+      p->last = value;
+    }
   }
   return 0;
 }
 
-static void child(const Track *track, int fd) {
-  signal(SIGTERM, SIG_DFL);
-  signal(SIGPIPE, SIG_DFL);
-  char path[PATH_MAX];
-  bool local = scan(NULL, track->id, path);
-  if (!local) {
-    char *url = NULL, error[192] = "Cannot initialize player";
-    if (player_url(track->id, &url, error) < 0) {
-      dprintf(fd, "ERROR %s\n", error);
-      _exit(1);
-    }
-    // The anonymous file disappears even after forced termination.
-    FILE *out = tmpfile();
-    CURL *curl = curl_easy_init();
-    if (!out || !curl) {
-      dprintf(fd, "ERROR Cannot initialize download\n");
-      _exit(1);
-    }
-    curl_easy_setopt(curl, CURLOPT_URL, url);
-    struct curl_slist *headers =
-        curl_slist_append(NULL, "Origin: https://www.youtube.com");
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-    curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.youtube.com/");
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, WEB_AGENT);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
-    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
-    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &fd);
-    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 180L);
-    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+// Keep one connection across 4 MiB requests. Never append a direct response
+// to a partially successful series of ranges.
+static bool transfer(const char *url, int fd, FILE *out) {
+  CURL *curl = curl_easy_init();
+  size_t capacity = strlen(url) + 80;
+  char *range = malloc(capacity);
+  struct curl_slist *headers =
+      curl_slist_append(NULL, "Origin: https://www.youtube.com");
+  bool ok = false;
+  if (!curl || !range || !headers)
+    goto done;
+  Progress p = {fd, -1, 0};
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.youtube.com/");
+  curl_easy_setopt(curl, CURLOPT_USERAGENT, WEB_AGENT);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
+  curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
+  curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &p);
+  curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 20L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+  curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
+  curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  bool ranged = expected > 0;
+  for (;;) {
+    long long length = expected - p.base;
+    if (length > 4194304)
+      length = 4194304;
+    if (ranged)
+      snprintf(range, capacity, "%s%crange=%lld-%lld", url,
+               strchr(url, '?') ? '&' : '?', p.base, p.base + length - 1);
+    curl_easy_setopt(curl, CURLOPT_URL, ranged ? range : url);
     CURLcode code = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_easy_cleanup(curl);
-    curl_slist_free_all(headers);
-    free(url);
-    unsigned char magic[4];
-    if (code != CURLE_OK || (status != 200 && status != 206) || fflush(out) ||
-        fseek(out, 0, SEEK_SET) || fread(magic, 1, 4, out) != 4 ||
-        memcmp(magic, "\x1a\x45\xdf\xa3", 4) ||
-        lseek(fileno(out), 0, SEEK_SET) < 0 || dup2(fileno(out), 0) < 0) {
-      dprintf(fd, "ERROR Invalid download (HTTP %ld, %s)\n", status,
-              curl_easy_strerror(code));
-      _exit(1);
+    if (ranged && status == 403) {
+      if (fflush(out) || ftruncate(fileno(out), 0) || fseeko(out, 0, SEEK_SET))
+        break;
+      p.base = 0;
+      ranged = false;
+      continue;
     }
-    strcpy(path, "pipe:0");
-  } else if (!freopen("/dev/null", "r", stdin))
-    _exit(1);
-  if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr))
-    _exit(1);
-  dprintf(fd, "%s\n", local ? "Playing local" : "Playing");
-  execlp("ffplay", "ffplay", "-nodisp", "-autoexit", "-loglevel", "error",
-         "-protocol_whitelist", "file,pipe", "-i", path, (char *)NULL);
-  dprintf(fd, "ERROR Cannot execute ffplay\n");
-  _exit(127);
+    if (code != CURLE_OK || (status != 200 && status != 206)) {
+      dprintf(fd, "ERROR Download HTTP %ld - %s\n", status,
+              curl_easy_strerror(code));
+      break;
+    }
+    long long written = ftello(out);
+    if (written <= p.base || (expected && written > expected)) {
+      dprintf(fd, "ERROR Invalid response size\n");
+      break;
+    }
+    if (!ranged || written == expected) {
+      ok = (!expected || written == expected) && !fflush(out);
+      if (!ok)
+        dprintf(fd, "ERROR Incomplete download\n");
+      break;
+    }
+    if (written - p.base > length)
+      break;
+    p.base = written;
+  }
+done:
+  if (curl)
+    curl_easy_cleanup(curl);
+  curl_slist_free_all(headers);
+  free(range);
+  return ok;
 }
 
-static char pending[512];
-static size_t used;
-bool playback_start(const Track *track) {
+static bool fetch(const Track *track, int fd, FILE *out) {
+  char *url = NULL, error[192] = "Cannot initialize player";
+  if (player_url(track->id, &url, error) < 0) {
+    dprintf(fd, "ERROR %s\n", error);
+    return false;
+  }
+  if (!*track->thumbnail || !strcmp(track->id, track->title))
+    send(fd, &details, sizeof details, MSG_NOSIGNAL);
+  bool ok = transfer(url, fd, out);
+  free(url);
+  return ok;
+}
+
+typedef struct {
+  pid_t pid;
+  int fd;
+  bool failed;
+} Job;
+static Job audio, download;
+static FILE *cache;
+static char temporary[PATH_MAX], destination[PATH_MAX];
+
+bool download_path(const Track *t, char *path, size_t size) {
+  const char *dir = library_dir();
+  if (!dir)
+    return false;
+  char stem[184];
+  snprintf(stem, sizeof stem, "%s%s%s", t->artists, *t->artists ? " - " : "",
+           t->title);
+  for (char *p = stem; *p; p++)
+    if (*p == '/' || (unsigned char)*p < 32)
+      *p = '_';
+  size_t n = strlen(stem);
+  if (n >= 180) {
+    n = 180;
+    while (n && (stem[n] & 0xc0) == 0x80)
+      n--;
+    stem[n] = 0;
+  }
+  return snprintf(path, size, "%s/%s [%s].webm", dir, stem, t->id) < (int)size;
+}
+
+static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair))
+    return false;
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pair[0]);
+    close(pair[1]);
+    return false;
+  }
+  if (!pid) {
+    close(pair[0]);
+    if (audio.pid)
+      close(audio.fd);
+    if (download.pid)
+      close(download.fd);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGPIPE, SIG_DFL);
+    int fd = pair[1];
+    char path[PATH_MAX];
+    bool save = job == &download;
+    int input = fileno(file);
+    if (!save && scan(NULL, t->id, path)) {
+      input = open(path, O_RDONLY | O_NOFOLLOW);
+      if (input < 0) {
+        dprintf(fd, "ERROR Cannot open local file\n");
+        _exit(1);
+      }
+    } else if (reuse) {
+      char buffer[65536];
+      off_t where = 0;
+      ssize_t n;
+      while ((n = pread(fileno(cache), buffer, sizeof buffer, where)) > 0) {
+        if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n)
+          _exit(1);
+        where += n;
+      }
+      if (n < 0 || fflush(file))
+        _exit(1);
+    } else if (!fetch(t, fd, file))
+      _exit(1);
+    _exit(audio_run(input, fd, player.volume, save) ? 0 : 1);
+  }
+  close(pair[1]);
+  *job = (Job){pid, pair[0], false};
+  return true;
+}
+static void cancel(Job *job) {
+  if (job->pid > 0) {
+    kill(job->pid, SIGKILL);
+    while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR) {
+    }
+    close(job->fd);
+    *job = (Job){0};
+  }
+}
+bool playback_start(const Track *t) {
   playback_stop();
-  int fds[2];
-  if (pipe(fds) < 0)
-    return false;
-  if (fcntl(fds[0], F_SETFL, O_NONBLOCK) < 0 ||
-      fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0 || (worker = fork()) < 0) {
-    close(fds[0]);
-    close(fds[1]);
+  cache = tmpfile();
+  if (!cache || !launch(&audio, t, cache, false)) {
+    playback_stop();
     return false;
   }
-  if (!worker) {
-    close(fds[0]);
-    child(track, fds[1]);
-    _exit(1);
-  }
-  close(fds[1]);
-  updates = fds[0];
-  selected = *track;
-  failed = false;
-  used = 0;
+  selected = *t;
   return true;
 }
 void playback_stop(void) {
-  if (worker > 0) {
-    kill(worker, SIGKILL);
-    while (waitpid(worker, NULL, 0) < 0 && errno == EINTR) {
-    }
-    worker = -1;
-  }
-  if (updates >= 0)
-    close(updates);
-  updates = -1;
+  cancel(&audio);
+  if (cache)
+    fclose(cache);
+  cache = NULL;
   playing = false;
+  player = (Player){.volume = player.volume};
 }
-bool playback_active(void) { return worker > 0; }
-bool playback_poll(char *message, size_t size) {
-  if (worker <= 0)
+bool playback_active(void) { return audio.pid > 0; }
+bool download_active(void) { return download.pid > 0; }
+void download_cancel(void) {
+  cancel(&download);
+  if (*temporary)
+    unlink(temporary);
+  *temporary = 0;
+}
+bool download_start(const Track *t, char *message, size_t size) {
+  if (!t || download_active())
     return false;
-  bool changed = false;
-  while (updates >= 0) {
-    ssize_t n = read(updates, pending + used, sizeof pending - 1 - used);
-    if (n < 0 && errno == EINTR)
+  char path[PATH_MAX];
+  if (scan(NULL, t->id, path)) {
+    snprintf(message, size, "Already in library");
+    return false;
+  }
+  const char *dir = library_dir();
+  if (!dir || !download_path(t, destination, sizeof destination))
+    goto fail;
+  char folder[PATH_MAX];
+  if (snprintf(folder, sizeof folder, "%s", dir) >= (int)sizeof folder)
+    goto fail;
+  for (char *p = folder + 1;; p++) {
+    if (*p && *p != '/')
       continue;
-    if (n < 0)
+    char c = *p;
+    *p = 0;
+    if (mkdir(folder, 0700) && errno != EEXIST)
+      goto fail;
+    *p = c;
+    if (!c)
       break;
-    if (!n) {
-      close(updates);
-      updates = -1;
-      break;
+  }
+  if (snprintf(path, sizeof path, "%s/.ymtui-XXXXXX", dir) >= (int)sizeof path)
+    goto fail;
+  int file = mkstemp(path);
+  if (file < 0)
+    goto fail;
+  strcpy(temporary, path);
+  FILE *out = fdopen(file, "w+b");
+  if (!out) {
+    close(file);
+    goto fail;
+  }
+  bool ok = launch(&download, t, out, playing && !strcmp(t->id, selected.id));
+  fclose(out);
+  if (!ok)
+    goto fail;
+  snprintf(message, size, "Saving WebM...");
+  return true;
+fail:
+  download_cancel();
+  snprintf(message, size, "Cannot create download in library");
+  return false;
+}
+
+static bool control(char key, int value) {
+  if (!audio.pid)
+    return false;
+  char buf[48];
+  int len = snprintf(buf, sizeof buf, "%c%d", key, value);
+  return send(audio.fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL) == len;
+}
+void playback_pause(bool value) {
+  if (playing && control('P', value))
+    player.paused = value;
+}
+void playback_seek(int ms) {
+  if (ms < 0)
+    ms = 0;
+  if (ms > player.total)
+    ms = player.total;
+  if (playing && control('S', ms))
+    player.ms = ms;
+}
+void playback_volume(int volume) {
+  volume = volume < 0 ? 0 : volume > 100 ? 100 : volume;
+  if (!audio.pid || control('V', volume))
+    player.volume = volume;
+}
+static bool poll_job(Job *job, char *message, size_t size) {
+  if (!job->pid)
+    return false;
+  bool save = job == &download, changed = false;
+  char buf[sizeof(Track) + 1];
+  ssize_t n;
+  while ((n = recv(job->fd, buf, sizeof buf - 1, MSG_DONTWAIT)) > 0) {
+    if (n == (ssize_t)sizeof(Track)) {
+      if (!save) {
+        Track info;
+        memcpy(&info, buf, sizeof info);
+        if (!*selected.thumbnail)
+          strcpy(selected.thumbnail, info.thumbnail);
+        if (!strcmp(selected.id, selected.title) && *info.title) {
+          strcpy(selected.title, info.title);
+          strcpy(selected.artists, info.artists);
+        }
+      }
+      continue;
     }
-    used += (size_t)n;
-    pending[used] = 0;
-    char *end;
-    while ((end = strchr(pending, '\n'))) {
-      *end = 0;
-      if (!strncmp(pending, "ERROR ", 6))
-        failed = true;
-      if (!strncmp(pending, "Playing", 7))
-        playing = true;
-      snprintf(message, size, "%s", failed ? pending + 6 : pending);
-      changed = true;
-      size_t consumed = (size_t)(end - pending) + 1;
-      used -= consumed;
-      memmove(pending, pending + consumed, used + 1);
-    }
+    buf[n] = 0;
+    buf[strcspn(buf, "\r\n")] = 0;
+    changed = true;
+    int pos, total, paused;
+    if (!save && sscanf(buf, "TIME %d %d %d", &pos, &total, &paused) == 3) {
+      if (!playing)
+        *message = 0;
+      playing = true;
+      player.ms = pos;
+      player.total = total;
+      player.paused = paused != 0;
+    } else if (!strncmp(buf, "ERROR ", 6)) {
+      job->failed = true;
+      snprintf(message, size, "%s", buf + 6);
+    } else
+      snprintf(message, size, "%s%s", save ? "Save  " : "", buf);
   }
   int status;
-  if (updates < 0 && waitpid(worker, &status, WNOHANG) == worker) {
-    worker = -1;
-    playing = false;
-    if (!failed)
+  if (n <= 0 && (n == 0 || errno == ECONNRESET) &&
+      waitpid(job->pid, &status, WNOHANG) == job->pid) {
+    bool ok = WIFEXITED(status) && !WEXITSTATUS(status);
+    bool reported = job->failed;
+    close(job->fd);
+    *job = (Job){0};
+    if (save) {
+      if (ok && link(temporary, destination)) {
+        snprintf(message, size, "Cannot save file - %s", strerror(errno));
+        reported = true;
+      }
+      download_cancel();
+    } else
+      playback_stop();
+    if (!reported)
       snprintf(message, size, "%s",
-               WIFEXITED(status) && !WEXITSTATUS(status) ? "Playback finished"
-                                                         : "Playback failed");
-    changed = true;
+               save ? (ok ? "Saved to library" : "Download failed")
+                    : (ok ? "Playback finished" : "Playback failed"));
+    return true;
   }
   return changed;
+}
+bool playback_poll(char *message, size_t size) {
+  bool changed = poll_job(&audio, message, size);
+  return poll_job(&download, message, size) || changed;
 }

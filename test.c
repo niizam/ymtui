@@ -10,11 +10,13 @@
 #define END "]}}]}}}}]}}}"
 #define ITEM(id)                                                               \
   "{\"musicResponsiveListItemRenderer\":{\"playlistItemData\":{\"videoId\":"   \
-  "\"" id "\"},\"flexColumns\":["                                              \
+  "\"" id "\"},\"thumbnail\":{\"musicThumbnailRenderer\":{\"thumbnail\":{"     \
+  "\"thumbnails\":[{\"url\":\"https://example.com/small\"},{\"url\":\"https:/" \
+  "/example.com/large\"}]}}},\"flexColumns\":["                                \
   "{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{"      \
-  "\"text\":\"Étude\"}]}}},"                                                  \
+  "\"text\":\"Étude\"}]}}},"                                                   \
   "{\"musicResponsiveListItemFlexColumnRenderer\":{\"text\":{\"runs\":[{"      \
-  "\"text\":\"A\"},{\"text\":\" & \"},{\"text\":\"B\"},{\"text\":\" • "      \
+  "\"text\":\"A\"},{\"text\":\" & \"},{\"text\":\"B\"},{\"text\":\" • "        \
   "\"},{\"text\":\"Album\"},{\"text\":\" • \"},{\"text\":\"1:02:03\"}]}}}]}}"
 
 int main(void) {
@@ -27,6 +29,7 @@ int main(void) {
                         "012345678-X") "," ITEM("012345678&X") END);
   assert(!r.error[0] && r.count == 1);
   Track *t = &r.tracks[0];
+  assert(!strcmp(t->thumbnail, "https://example.com/large"));
   assert(!strcmp(t->title, "Étude") && !strcmp(t->artists, "A & B"));
   assert(!strcmp(t->album, "Album") && !strcmp(t->duration, "1:02:03"));
   puts("engine tests passed");

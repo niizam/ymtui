@@ -5,6 +5,19 @@
 #include <stdbool.h>
 
 bool playback_start(const Track *track);
+bool audio_run(int file, int fd, int volume, bool validate_only);
+typedef struct {
+  int ms, total, volume;
+  bool paused;
+} Player;
+extern Player player;
+void playback_pause(bool value);
+void playback_seek(int ms);
+void playback_volume(int volume);
+bool download_path(const Track *t, char *path, size_t size);
+bool download_start(const Track *t, char *message, size_t size);
+bool download_active(void);
+void download_cancel(void);
 void playback_library(Results *tracks);
 const Track *playback_current(void);
 void playback_stop(void);
