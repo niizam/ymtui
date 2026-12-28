@@ -151,46 +151,111 @@ done:
     json_object_put(root);
   return result;
 }
-static int player_url(const char *id, char **url, char error[192]) {
-  CURL *curl = curl_easy_init();
-  struct curl_slist *headers = NULL;
-  Buffer response = {0};
-  char post[512];
-  snprintf(
-      post, sizeof post,
-      "{\"context\":{\"client\":{\"clientName\":\"WEB_REMIX\","
-      "\"clientVersion\":\"1.20260701.01.00\",\"hl\":\"en\",\"gl\":\"US\"}},"
-      "\"videoId\":\"%s\"}",
-      id);
-  if (!curl)
-    return -1;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Origin: https://music.youtube.com");
-  headers = curl_slist_append(headers, "X-YouTube-Client-Name: 67");
-  headers =
-      curl_slist_append(headers, "X-YouTube-Client-Version: 1.20260701.01.00");
-  curl_easy_setopt(
-      curl, CURLOPT_URL,
-      "https://music.youtube.com/youtubei/v1/player?prettyPrint=false");
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, post);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+// Keep the watch page and player request in one fresh, in-memory session.
+static char *watch_visitor(CURL *curl, const char *id) {
+  char page[96];
+  Buffer html = {0};
+  snprintf(page, sizeof page, "https://www.youtube.com/watch?v=%s", id);
+  curl_easy_setopt(curl, CURLOPT_URL, page);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &html);
   CURLcode code = curl_easy_perform(curl);
   long status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-  if (code == CURLE_OK && status == 200)
-    *url = find_url(response.data ? response.data : "", error);
-  else if (code != CURLE_OK)
-    snprintf(error, 192, "Player request failed - %s",
-             curl_easy_strerror(code));
-  else
-    snprintf(error, 192, "Player returned HTTP %ld", status);
-  free(response.data);
-  curl_slist_free_all(headers);
+  const char marker[] = "\"VISITOR_DATA\":\"";
+  char *visitor = NULL;
+  if (code == CURLE_OK && status < 400 && html.data) {
+    char *p = strstr(html.data, marker);
+    if (p) {
+      p += sizeof marker - 1;
+      size_t n = strcspn(p, "\"\r\n");
+      if (n && n < 2048 && p[n] == '"')
+        visitor = strndup(p, n);
+    }
+  }
+  free(html.data);
+  return visitor;
+}
+
+#define WEB_AGENT                                                              \
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "              \
+  "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+
+static int player_url(const char *id, char **url, char error[192]) {
+  CURL *curl = curl_easy_init();
+  if (!curl)
+    return -1;
+  struct curl_slist *headers =
+      curl_slist_append(NULL, "Accept-Language: en-US,en;q=0.9");
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_COOKIEFILE, "");
+  curl_easy_setopt(curl, CURLOPT_COOKIELIST,
+                   ".youtube.com\tTRUE\t/\tFALSE\t0\tSOCS\tCAI");
+  curl_easy_setopt(curl, CURLOPT_COOKIELIST,
+                   ".youtube.com\tTRUE\t/\tFALSE\t0\tPREF\thl=en&tz=UTC");
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
+  char *visitor = watch_visitor(curl, id);
+  struct json_object *body = json_tokener_parse(
+      "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":"
+      "\"1.02\","
+      "\"hl\":\"en\",\"gl\":\"US\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0,"
+      "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\","
+      "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"}},"
+      "\"contentCheckOk\":true,\"racyCheckOk\":true}");
+  json_object_object_add(body, "videoId", json_object_new_string(id));
+  if (visitor) {
+    struct json_object *client = json_object_object_get(
+        json_object_object_get(body, "context"), "client");
+    json_object_object_add(client, "visitorData",
+                           json_object_new_string(visitor));
+    char header[2100];
+    snprintf(header, sizeof header, "X-Goog-Visitor-Id: %s", visitor);
+    headers = curl_slist_append(headers, header);
+    free(visitor);
+  }
+  headers = curl_slist_append(headers, "Content-Type: application/json");
+  headers = curl_slist_append(headers, "Origin: https://www.youtube.com");
+  headers = curl_slist_append(headers, "X-YouTube-Client-Name: 101");
+  headers = curl_slist_append(headers, "X-YouTube-Client-Version: 1.02");
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.youtube.com/");
+  curl_easy_setopt(
+      curl, CURLOPT_USERAGENT,
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
+      "(KHTML, like Gecko) Version/26.0 Safari/605.1.15");
+  curl_easy_setopt(
+      curl, CURLOPT_URL,
+      "https://www.youtube.com/youtubei/v1/player?"
+      "key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false");
+  curl_easy_setopt(
+      curl, CURLOPT_POSTFIELDS,
+      json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN));
+  for (int attempt = 0; attempt < 3; attempt++) {
+    Buffer response = {0};
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    CURLcode code = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    if (code == CURLE_OK && status == 200)
+      *url = find_url(response.data ? response.data : "", error);
+    else if (code != CURLE_OK)
+      snprintf(error, 192, "Player request failed - %s",
+               curl_easy_strerror(code));
+    else
+      snprintf(error, 192, "Player returned HTTP %ld", status);
+    free(response.data);
+    if (code == CURLE_OK && status != 429 && status < 500)
+      break;
+    if (attempt < 2)
+      sleep(1u << attempt);
+  }
   curl_easy_cleanup(curl);
+  curl_slist_free_all(headers);
+  json_object_put(body);
   return *url ? 0 : -1;
 }
 static int progress(void *opaque, curl_off_t total, curl_off_t now,
@@ -226,6 +291,13 @@ static void child(const Track *track, int fd) {
       _exit(1);
     }
     curl_easy_setopt(curl, CURLOPT_URL, url);
+    struct curl_slist *headers =
+        curl_slist_append(NULL, "Origin: https://www.youtube.com");
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_REFERER, "https://www.youtube.com/");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, WEB_AGENT);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, out);
     curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, progress);
     curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &fd);
@@ -236,6 +308,7 @@ static void child(const Track *track, int fd) {
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
     free(url);
     unsigned char magic[4];
     if (code != CURLE_OK || (status != 200 && status != 206) || fflush(out) ||

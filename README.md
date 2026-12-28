@@ -18,6 +18,7 @@ bmake
 bmake check
 ./ymtui
 ./ymtui --local
+./ymtui --video jNQXAC9IVRw
 ./ymtui moonlight sonata
 ```
 
@@ -71,14 +72,20 @@ standard error and return status 1.
 ## Design and limits
 
 - The search and playback model follows the supplied `youtube_engine.py`
-  concept. The C implementation sends search and player requests directly to
-  YouTube Music. It runs without Python or yt-dlp. The player uses the
-  anonymous web client and cannot play tracks requiring sign-in.
+  concept for search and the supplied ytengine `get_player()` for playback.
+  The C client searches YouTube Music and uses a fresh in-memory YouTube
+  session for the watch page and player request. It uses the same public
+  web key and visionOS client profile as ytengine. It runs without Python
+  or yt-dlp and cannot play tracks requiring sign-in.
+- `--video VIDEO_ID` starts playback directly using an 11-character ID.
+  This mode displays the ID as the title. Search results retain their
+  title, artist and album. Both modes check the local library first.
 - ymtui selects an Opus audio stream from the player response, downloads it to
   a temporary file, and passes that file to ffplay. It does not implement a
   general media decoder or format conversion layer.
 - The web client's search endpoint is unofficial. Changes to the client
-  version, song filter or response structure may require updating `engine.c`.
+  version, song filter or response structure may require updating `engine.c`
+  or `playback.c`.
   Results use the first page (up to 50 songs) with English interface labels.
 - The saved list holds 50 tracks in memory and is cleared on exit.
 - libcurl's multi interface waits on network activity and keyboard input

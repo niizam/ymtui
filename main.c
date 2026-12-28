@@ -406,7 +406,9 @@ static int interactive(void) {
     return 1;
   bool dirty = true;
   mpris_init();
-  if (local)
+  if (songs.count)
+    open_song(&songs.tracks[0]);
+  else if (local)
     input('l');
   else if (*query)
     search();
@@ -483,7 +485,7 @@ int main(int argc, char **argv) {
   bool batch = argc > 1 && !strcmp(argv[1], "--list");
   if (argc > 1 && (!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help"))) {
     puts("Usage: ymtui [QUERY ...]\n       ymtui --list QUERY ...\n       "
-         "ymtui --local");
+         "ymtui --local\n       ymtui --video VIDEO_ID");
     return 0;
   }
   for (int i = batch ? 2 : 1; i < argc; i++) {
@@ -498,6 +500,19 @@ int main(int argc, char **argv) {
   if ((batch || argc > 1) && !query[strspn(query, " \t\r\n")]) {
     fprintf(stderr, "Expected a search query\n");
     return 2;
+  }
+  if (argc > 1 && !strcmp(argv[1], "--video")) {
+    if (argc != 3 || strlen(argv[2]) != 11 ||
+        strspn(argv[2], "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01"
+                        "23456789_-") != 11) {
+      fprintf(stderr, "Expected an 11-character video ID\n");
+      return 2;
+    }
+    songs.count = 1;
+    strcpy(songs.tracks[0].id, argv[2]);
+    strcpy(songs.tracks[0].title, argv[2]);
+    strcpy(songs.tracks[0].duration, "--:--");
+    strcpy(query, argv[2]);
   }
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK)
     return 1;
