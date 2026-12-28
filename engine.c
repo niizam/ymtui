@@ -1,27 +1,10 @@
 #include "engine.h"
+#include "json.h"
 #include <curl/curl.h>
-#include <json-c/json.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct json_object Json;
-static Json *get(Json *obj, const char *key) {
-  return json_object_object_get(obj, key);
-}
-static size_t length(Json *a) {
-  return json_object_is_type(a, json_type_array) ? json_object_array_length(a)
-                                                 : 0;
-}
-static Json *at(Json *a, size_t i) {
-  return i < length(a) ? json_object_array_get_idx(a, i) : NULL;
-}
-static const char *str(Json *obj, const char *key) {
-  Json *value = get(obj, key);
-  return json_object_is_type(value, json_type_string)
-             ? json_object_get_string(value)
-             : "";
-}
 static Json *runs(Json *cols, size_t n) {
   return get(get(get(at(cols, n), "musicResponsiveListItemFlexColumnRenderer"),
                  "text"),
@@ -79,19 +62,20 @@ static void parse_track(Results *out, Json *row) {
 }
 void parse_results(Results *out, const char *data) {
   *out = (Results){0};
-  Json *root = json_tokener_parse(data);
+  JsonDoc doc = json_parse(data);
+  Json *root = doc.root;
   Json *tabs =
       get(get(get(root, "contents"), "tabbedSearchResultsRenderer"), "tabs");
   Json *page = get(get(at(tabs, 0), "tabRenderer"), "content");
   Json *sections = get(get(page, "sectionListRenderer"), "contents");
-  if (!json_object_is_type(sections, json_type_array))
+  if (!is_array(sections))
     strcpy(out->error, "Unexpected YouTube Music response");
   for (size_t i = 0; i < length(sections); i++) {
     Json *items = get(get(at(sections, i), "musicShelfRenderer"), "contents");
     for (size_t j = 0; j < length(items) && out->count < LIMIT; j++)
       parse_track(out, get(at(items, j), "musicResponsiveListItemRenderer"));
   }
-  json_object_put(root);
+  json_free(&doc);
 }
 
 static struct {
@@ -136,31 +120,33 @@ bool start_search(const char *query, Results *out) {
   req.multi = curl_multi_init();
   req.easy = curl_easy_init();
   req.headers = curl_slist_append(NULL, "Content-Type: application/json");
-  Json *post = json_tokener_parse(
+  static const char prefix[] =
       "{\"context\":{\"client\":{\"clientName\":\"WEB_REMIX\","
       "\"clientVersion\":\"1.20260101.01.00\",\"hl\":\"en\"}},\"params\":"
-      "\"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D\"}");
+      "\"EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D\",\"query\":";
+  char *quoted = json_quote(query);
+  char *post = quoted ? malloc(sizeof prefix + strlen(quoted) + 1) : NULL;
+  if (post)
+    sprintf(post, "%s%s}", prefix, quoted);
+  free(quoted);
   if (!req.multi || !req.easy || !req.headers || !post)
     goto fail;
-  json_object_object_add(post, "query", json_object_new_string(query));
   CURL *c = req.easy;
   if (curl_easy_setopt(
           c, CURLOPT_URL,
           "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") ||
       curl_easy_setopt(c, CURLOPT_HTTPHEADER, req.headers) ||
-      curl_easy_setopt(
-          c, CURLOPT_COPYPOSTFIELDS,
-          json_object_to_json_string_ext(post, JSON_C_TO_STRING_PLAIN)) ||
+      curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, post) ||
       curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive) ||
       curl_easy_setopt(c, CURLOPT_TIMEOUT, 18L) ||
       curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L) ||
       curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "") ||
       curl_multi_add_handle(req.multi, c) != CURLM_OK)
     goto fail;
-  json_object_put(post);
+  free(post);
   return true;
 fail:
-  json_object_put(post);
+  free(post);
   strcpy(out->error, "Cannot initialize search");
   cancel_search();
   return false;

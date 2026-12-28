@@ -8,10 +8,17 @@ the service's reason.
 
 ## Build and run
 
-Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer, json-c,
+Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer,
 libopus and SDL2 with their development headers. Clang is
 the default. The interface uses termios and ANSI escape sequences directly.
 Use a UTF-8 locale and a terminal at least 42 columns wide and 10 rows tall.
+
+The repository includes [hojson](https://github.com/luphi/hojson/blob/main/hojson.h)
+in `vendor/hojson.h` under the 0BSD license. The original license is
+included in the header. Its upstream Git blob is
+`7185b3a007e3661d1bf03a65b41c21543982fd15`. Only `json.c` compiles
+the implementation. It handles JSON request quoting and normalizes
+escaped Unicode before parsing responses.
 
 ```sh
 bmake

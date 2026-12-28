@@ -1,10 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
 #include "playback.h"
+#include "json.h"
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <json-c/json.h>
 #include <limits.h>
 #include <signal.h>
 #include <stdio.h>
@@ -109,22 +109,15 @@ static size_t receive(void *ptr, size_t size, size_t count, void *opaque) {
   p[b->size] = 0;
   return n;
 }
-static const char *json_string(struct json_object *object, const char *key) {
-  struct json_object *value = NULL;
-  if (!object || !json_object_object_get_ex(object, key, &value) ||
-      !json_object_is_type(value, json_type_string))
-    return "";
-  return json_object_get_string(value);
-}
+
 static char *find_url(const char *data, char error[192]) {
-  struct json_object *root = json_tokener_parse(data), *streaming = NULL,
-                     *formats = NULL;
+  JsonDoc doc = json_parse(data);
+  Json *root = doc.root;
   char *result = NULL;
-  struct json_object *status =
-      json_object_object_get(root, "playabilityStatus");
-  const char *state = json_string(status, "status");
+  Json *status = get(root, "playabilityStatus");
+  const char *state = str(status, "status");
   if (strcmp(state, "OK")) {
-    const char *why = json_string(status, "reason");
+    const char *why = str(status, "reason");
     snprintf(error, 192, "%.40s - %.140s",
              *state ? state : "Invalid player response",
              *why ? why : "No reason supplied");
@@ -134,45 +127,34 @@ static char *find_url(const char *data, char error[192]) {
     goto done;
   }
   strcpy(error, "No direct Opus/WebM audio available");
-  struct json_object *video = json_object_object_get(root, "videoDetails");
-  struct json_object *thumbs = json_object_object_get(
-      json_object_object_get(video, "thumbnail"), "thumbnails");
-  snprintf(details.title, sizeof details.title, "%s",
-           json_string(video, "title"));
-  snprintf(details.artists, sizeof details.artists, "%s",
-           json_string(video, "author"));
-  if (json_object_is_type(thumbs, json_type_array) &&
-      json_object_array_length(thumbs)) {
-    const char *art = json_string(
-        json_object_array_get_idx(thumbs, json_object_array_length(thumbs) - 1),
-        "url");
+  Json *video = get(root, "videoDetails");
+  Json *thumbs = get(get(video, "thumbnail"), "thumbnails");
+  snprintf(details.title, sizeof details.title, "%s", str(video, "title"));
+  snprintf(details.artists, sizeof details.artists, "%s", str(video, "author"));
+  if (length(thumbs)) {
+    const char *art = str(at(thumbs, length(thumbs) - 1), "url");
     if (!strncmp(art, "https://", 8) && strlen(art) < sizeof details.thumbnail)
       strcpy(details.thumbnail, art);
   }
-  if (!json_object_object_get_ex(root, "streamingData", &streaming) ||
-      !json_object_object_get_ex(streaming, "adaptiveFormats", &formats) ||
-      !json_object_is_type(formats, json_type_array))
-    goto done;
-  int best = -1;
-  for (size_t i = 0; i < json_object_array_length(formats); i++) {
-    struct json_object *format = json_object_array_get_idx(formats, i);
-    const char *mime = json_string(format, "mimeType");
-    const char *url = json_string(format, "url");
-    int rate = json_object_get_int(json_object_object_get(format, "bitrate"));
+  Json *formats = get(get(root, "streamingData"), "adaptiveFormats");
+  long long best = -1;
+  for (size_t i = 0; i < length(formats); i++) {
+    Json *format = at(formats, i);
+    const char *mime = str(format, "mimeType");
+    const char *url = str(format, "url");
+    long long rate = json_integer(format, "bitrate");
     if (strstr(mime, "audio/webm") && strstr(mime, "opus") &&
         !strncmp(url, "https://", 8) && rate > best) {
       free(result);
       result = strdup(url);
-      expected = json_object_get_int64(
-          json_object_object_get(format, "contentLength"));
+      expected = json_integer(format, "contentLength");
       if (expected < 0)
         expected = 0;
       best = rate;
     }
   }
 done:
-  if (root)
-    json_object_put(root);
+  json_free(&doc);
   return result;
 }
 // Keep the watch page and player request in one fresh, in-memory session.
@@ -223,19 +205,30 @@ static int player_url(const char *id, char **url, char error[192]) {
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
   curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
   char *visitor = watch_visitor(curl, id);
-  struct json_object *body = json_tokener_parse(
+  static const char format[] =
       "{\"context\":{\"client\":{\"clientName\":\"VISIONOS\",\"clientVersion\":"
       "\"1.02\","
       "\"hl\":\"en\",\"gl\":\"US\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0,"
       "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\","
-      "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"}},"
-      "\"contentCheckOk\":true,\"racyCheckOk\":true}");
-  json_object_object_add(body, "videoId", json_object_new_string(id));
+      "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"%s%s}},"
+      "\"contentCheckOk\":true,\"racyCheckOk\":true,\"videoId\":%s}";
+  const char *key = visitor ? ",\"visitorData\":" : "";
+  char *token = json_quote(visitor ? visitor : "");
+  char *video_id = json_quote(id);
+  char *body = token && video_id ? malloc(sizeof format + strlen(key) +
+                                          strlen(token) + strlen(video_id))
+                                 : NULL;
+  if (body)
+    sprintf(body, format, key, visitor ? token : "", video_id);
+  free(token);
+  free(video_id);
+  if (!body) {
+    free(visitor);
+    curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
+    return -1;
+  }
   if (visitor) {
-    struct json_object *client = json_object_object_get(
-        json_object_object_get(body, "context"), "client");
-    json_object_object_add(client, "visitorData",
-                           json_object_new_string(visitor));
     char header[2100];
     snprintf(header, sizeof header, "X-Goog-Visitor-Id: %s", visitor);
     headers = curl_slist_append(headers, header);
@@ -255,9 +248,7 @@ static int player_url(const char *id, char **url, char error[192]) {
       curl, CURLOPT_URL,
       "https://www.youtube.com/youtubei/v1/player?"
       "key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false");
-  curl_easy_setopt(
-      curl, CURLOPT_POSTFIELDS,
-      json_object_to_json_string_ext(body, JSON_C_TO_STRING_PLAIN));
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
   for (int attempt = 0; attempt < 3; attempt++) {
     Buffer response = {0};
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
@@ -279,7 +270,7 @@ static int player_url(const char *id, char **url, char error[192]) {
   }
   curl_easy_cleanup(curl);
   curl_slist_free_all(headers);
-  json_object_put(body);
+  free(body);
   return *url ? 0 : -1;
 }
 
