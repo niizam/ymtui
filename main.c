@@ -23,15 +23,22 @@
 #define BOLD "\033[1m"
 #define SELECT "\033[1;97;48;5;24m"
 #define QUERY 512
-static Results songs, saved, downloads, queue;
-enum View { SONGS, SAVED, LOCAL };
-static enum View tab, before_saved;
-static size_t pos[3], queued;
+static Results songs, saved, downloads;
+// Explicit picks precede the remaining search results.
+static struct {
+  Track tracks[2 * LIMIT];
+  size_t count, picks;
+} queue;
+enum View { SONGS, SAVED, LOCAL, QUEUE };
+static enum View tab, before_saved, before_queue;
+static size_t pos[4], following;
 static unsigned generation, queue_generation;
 static bool editing, plain, start_local;
 static bool dialog;
 static Track choice;
-static char target[PATH_MAX];
+static char folder[PATH_MAX], filename[NAME_MAX + 1], dialog_error[160];
+static bool edit_name;
+static size_t cursor[2];
 static char query[QUERY], draft[QUERY], notice[256];
 static int rows, cols, page;
 static struct termios original;
@@ -104,8 +111,15 @@ static void field(const char *s, int width) {
   while (width-- > 0)
     putchar(' ');
 }
-static Results *view(void) {
-  return tab == LOCAL ? &downloads : tab == SAVED ? &saved : &songs;
+typedef struct {
+  Track *tracks;
+  size_t count;
+} List;
+static List view(void) {
+  if (tab == QUEUE)
+    return (List){queue.tracks, queue.count};
+  Results *r = tab == LOCAL ? &downloads : tab == SAVED ? &saved : &songs;
+  return (List){r->tracks, r->count};
 }
 static void toggle_local(void) {
   if (tab == LOCAL) {
@@ -137,22 +151,27 @@ static void draw(void) {
     fflush(stdout);
     return;
   }
-  Results *v = view();
-  size_t cur = pos[tab], top = cur / (size_t)page * page;
+  List v = view();
+  size_t cur = pos[tab], first = cur / (size_t)page * page;
   line(1);
   style(RED);
-  printf(" ymtui  ");
+  printf(" ymtui ");
   style(tab == SONGS ? BOLD : DIM);
-  printf("%cSongs %zu  ", tab == SONGS ? '>' : ' ', songs.count);
+  printf("%cSongs %zu ", tab == SONGS ? '>' : ' ', songs.count);
   style(tab == SAVED ? BOLD : DIM);
-  printf("%cSaved %zu  ", tab == SAVED ? '>' : ' ', saved.count);
+  printf("%cSaved %zu ", tab == SAVED ? '>' : ' ', saved.count);
   style(tab == LOCAL ? BOLD : DIM);
   printf("%cLocal", tab == LOCAL ? '>' : ' ');
+  style(tab == QUEUE ? BOLD : DIM);
+  printf(" %cQueue", tab == QUEUE ? '>' : ' ');
+  if (cols >= 47)
+    printf(" %zu", queue.count);
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
   const char *s = editing        ? draft
+                  : tab == QUEUE ? "Up next   + queued   * autoplay"
                   : tab == LOCAL ? "Local downloads"
                   : tab == SAVED ? "Saved songs"
                                  : query;
@@ -189,12 +208,13 @@ static void draw(void) {
   printf("TIME");
   for (int i = 0; i < page; i++) {
     line(i + 4);
-    size_t k = top + i;
-    if (k >= v->count) {
+    size_t k = first + i;
+    if (k >= v.count) {
       if (i == 0) {
         style(DIM);
         printf("  ");
-        field(tab == SAVED   ? "Press s on a song to save it."
+        field(tab == QUEUE   ? "Press a on a song to add it here."
+              : tab == SAVED ? "Press s on a song to save it."
               : tab == LOCAL ? "No downloads found in YMTUI_LIBRARY"
               : searching()  ? "Searching YouTube Music..."
               : *songs.error ? songs.error
@@ -204,10 +224,12 @@ static void draw(void) {
       }
       continue;
     }
-    Track *t = &v->tracks[k];
+    Track *t = &v.tracks[k];
     if (k == cur)
       style(SELECT);
-    printf(" %c  ", index_saved(t) < saved.count ? '*' : ' ');
+    printf(" %c  ", tab == QUEUE ? (k < queue.picks ? '+' : '*')
+                    : index_saved(t) < saved.count ? '*'
+                                                   : ' ');
     field(t->title, title - 1);
     putchar(' ');
     if (artist) {
@@ -220,7 +242,7 @@ static void draw(void) {
     }
     field(t->duration, 9);
   }
-  Track *t = v->count ? &v->tracks[cur] : NULL;
+  Track *t = v.count ? &v.tracks[cur] : NULL;
   line(rows - 5);
   style(BOLD);
   if (t) {
@@ -270,15 +292,17 @@ static void draw(void) {
     printf("  ");
     field(notice, cols - 3);
   } else if (t)
-    printf("  %zu / %zu", cur + 1, v->count);
+    printf("  %zu / %zu", cur + 1, v.count);
   line(rows - 1);
   style(RESET);
   printf("  ");
-  field(editing ? "Enter search   Esc cancel   ^U clear"
-        : tab == LOCAL
-            ? "Enter play  l search results  s save  Tab saved  x stop"
-            : "Enter play  d download  l local  s save  Tab saved  x stop",
-        cols - 3);
+  field(
+      editing ? "Enter search   Esc cancel   ^U clear"
+      : tab == QUEUE
+          ? "Enter play  p first  r remove  Q back  n next  C clear  d download"
+          : "p play next  a add  Q queue  n skip  d download  l local  s save  "
+            "Tab saved",
+      cols - 3);
   line(rows);
   style(DIM);
   printf("  ");
@@ -286,28 +310,55 @@ static void draw(void) {
     field("Backspace delete   ^C quit", cols - 3);
   else {
     field(cols >= 66
-              ? "Space pause   <-/-> seek 10s   +/- volume   / search   q quit"
+              ? "Space pause  <-/-> seek  +/- vol  x stop  / search  q quit"
               : "Space pause  <> seek  +/- vol  / find  q",
           cols - 3);
   }
   if (dialog) {
-    int w = cols - 6 < 82 ? cols - 6 : 82;
-    int margin = (cols - w) / 2;
-    const char *lines[] = {"Download Opus / WebM",
-                           choice.title,
-                           choice.artists,
-                           "Save to",
-                           target,
-                           "Enter save    Esc cancel",
-                           ""};
-    for (int j = 0; j < 7; j++) {
-      printf("\033[%d;%dH", (rows - 7) / 2 + 1 + j, margin + 1);
+    int w = cols - 4 < 90 ? cols - 4 : 90, margin = (cols - w) / 2,
+        top = (rows - 9) / 2 + 1;
+    int caret = 0;
+    for (int j = 0; j < 9; j++) {
+      printf("\033[%d;%dH", top + j, margin + 1);
       style(SELECT);
       printf("  ");
-      field(lines[j], w - 4);
+      const char *labels[] = {"Download Opus / WebM",
+                              choice.title,
+                              "Folder",
+                              folder,
+                              "Filename",
+                              filename,
+                              dialog_error,
+                              "Tab switch   Ctrl-U clear",
+                              "Enter save   Esc cancel"};
+      if (j == 3 + 2 * (int)edit_name) {
+        style(RESET);
+        const char *text = labels[j];
+        size_t end = cursor[edit_name], start = end;
+        int space = w - 5;
+        while (start) {
+          size_t prev = start - 1;
+          while (prev && ((unsigned char)text[prev] & 0xc0) == 0x80)
+            prev--;
+          wchar_t ch;
+          int width =
+              mbtowc(&ch, text + prev, start - prev) > 0 ? wcwidth(ch) : 1;
+          if (width < 0)
+            width = 1;
+          if (width > space)
+            break;
+          space -= width;
+          start = prev;
+        }
+        caret = margin + 3 + w - 5 - space;
+        field(text + start, w - 4);
+        style(SELECT);
+      } else
+        field(labels[j], w - 4);
       printf("  ");
       style(RESET);
     }
+    printf("\033[%d;%dH\033[?25h", top + 3 + 2 * (int)edit_name, caret);
   }
   style(RESET);
   if (editing) {
@@ -330,24 +381,86 @@ static void open_song(const Track *t) {
   } else
     strcpy(notice, "Cannot start audio worker");
 }
-// Keep the order at play time even while another search replaces the view.
-static void play_selection(void) {
-  queue.count = 0;
-  if (tab == SONGS) {
-    queue = songs;
-    queued = pos[SONGS];
-    queue_generation = generation;
+
+static size_t queued_index(const Track *t) {
+  for (size_t i = 0; i < queue.count; i++)
+    if (!strcmp(queue.tracks[i].id, t->id))
+      return i;
+  return queue.count;
+}
+static void remove_entry(size_t i) {
+  if (i >= queue.count)
+    return;
+  if (i < queue.picks)
+    queue.picks--;
+  queue.count--;
+  memmove(queue.tracks + i, queue.tracks + i + 1,
+          (queue.count - i) * sizeof(Track));
+  if (pos[QUEUE] && (pos[QUEUE] > i || pos[QUEUE] >= queue.count))
+    pos[QUEUE]--;
+}
+static void enqueue_track(Track t, bool first) {
+  size_t old = queued_index(&t);
+  if (queue.picks == LIMIT && old >= queue.picks) {
+    strcpy(notice, "Queue full - remove a pick first");
+    return;
   }
-  open_song(&view()->tracks[pos[tab]]);
+  remove_entry(old);
+  size_t i = first ? 0 : queue.picks;
+  memmove(queue.tracks + i + 1, queue.tracks + i, (queue.count - i) * sizeof t);
+  queue.tracks[i] = t;
+  queue.picks++;
+  queue.count++;
+  pos[QUEUE] = tab == QUEUE ? i : 0;
+  snprintf(notice, sizeof notice, "%s  %.210s",
+           first ? "Playing next" : "Queued", t.title);
+}
+static void play_entry(size_t i) {
+  Track t = queue.tracks[i];
+  remove_entry(i);
+  if (queue_generation == generation && following == pos[SONGS]) {
+    for (size_t j = 0; j < songs.count; j++) {
+      if (!strcmp(songs.tracks[j].id, t.id)) {
+        following = pos[SONGS] = j;
+        break;
+      }
+    }
+  }
+  open_song(&t);
+}
+static void play_selection(void) {
+  if (tab == QUEUE) {
+    play_entry(pos[QUEUE]);
+    return;
+  }
+  Track t = view().tracks[pos[tab]];
+  // Replace the automatic tail, preserving songs explicitly queued earlier.
+  queue.count = queue.picks;
+  remove_entry(queued_index(&t));
+  if (tab == SONGS) {
+    queue_generation = generation;
+    following = pos[SONGS];
+    for (size_t i = following + 1; i < songs.count; i++)
+      if (queued_index(&songs.tracks[i]) == queue.count)
+        queue.tracks[queue.count++] = songs.tracks[i];
+  } else
+    following = LIMIT;
+  pos[QUEUE] = 0;
+  open_song(&t);
 }
 static void advance(void) {
-  if (!queue.count || queued + 1 >= queue.count)
-    return;
-  if (queue_generation == generation && pos[SONGS] == queued)
-    pos[SONGS]++;
-  open_song(&queue.tracks[++queued]);
+  if (queue.count)
+    play_entry(0);
 }
-enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN };
+static void toggle_queue(void) {
+  if (tab == QUEUE)
+    tab = before_queue;
+  else {
+    before_queue = tab;
+    tab = QUEUE;
+  }
+}
+enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN, LEFT, RIGHT, DELETE_KEY };
 static int key(void) {
   unsigned char c;
   if (read(0, &c, 1) != 1)
@@ -370,9 +483,11 @@ static int key(void) {
     if (c == 'B')
       return DOWN;
     if (c == 'C')
-      return '>';
+      return RIGHT;
     if (c == 'D')
-      return '<';
+      return LEFT;
+    if (c == '~' && number == 3)
+      return DELETE_KEY;
     if (c == 'H')
       return HOME;
     if (c == 'F')
@@ -386,14 +501,87 @@ static int key(void) {
   }
   return 0;
 }
+
+static size_t previous_char(const char *text, size_t i) {
+  if (i)
+    i--;
+  while (i && ((unsigned char)text[i] & 0xc0) == 0x80)
+    i--;
+  return i;
+}
+static size_t next_char(const char *text, size_t i) {
+  if (text[i])
+    i++;
+  while (((unsigned char)text[i] & 0xc0) == 0x80)
+    i++;
+  return i;
+}
+static void edit_download(int c) {
+  char *text = edit_name ? filename : folder;
+  size_t *i = cursor + edit_name, n = strlen(text);
+  size_t capacity = edit_name ? sizeof filename : sizeof folder;
+  *dialog_error = 0;
+  switch (c) {
+  case 27:
+    dialog = false;
+    break;
+  case 9:
+  case UP:
+  case DOWN:
+    edit_name = !edit_name;
+    break;
+  case 13:
+  case 10:
+    if (download_start(&choice, folder, filename, notice, sizeof notice))
+      dialog = false;
+    else
+      snprintf(dialog_error, sizeof dialog_error, "%.159s", notice);
+    break;
+  case HOME:
+  case 1:
+    *i = 0;
+    break;
+  case END:
+  case 5:
+    *i = n;
+    break;
+  case LEFT:
+    *i = previous_char(text, *i);
+    break;
+  case RIGHT:
+    *i = next_char(text, *i);
+    break;
+  case 21:
+    *text = 0;
+    *i = 0;
+    break;
+  case 8:
+  case 127: {
+    size_t prev = previous_char(text, *i);
+    memmove(text + prev, text + *i, n - *i + 1);
+    *i = prev;
+    break;
+  }
+  case DELETE_KEY: {
+    size_t end = next_char(text, *i);
+    memmove(text + *i, text + end, n - end + 1);
+    break;
+  }
+  default:
+    if (c >= 32 && c < 256) {
+      if (n + 1 >= capacity) {
+        strcpy(dialog_error, "Field too long");
+        break;
+      }
+      memmove(text + *i + 1, text + *i, n - *i + 1);
+      text[(*i)++] = (char)c;
+    }
+  }
+}
 static void input(int c) {
   *notice = 0;
   if (dialog) {
-    if (c == 13 || c == 10 || c == 'y') {
-      download_start(&choice, notice, sizeof notice);
-      dialog = false;
-    } else if (c == 27 || c == 'n' || c == 'q')
-      dialog = false;
+    edit_download(c);
     return;
   }
   if (editing) {
@@ -420,18 +608,48 @@ static void input(int c) {
     }
     return;
   }
-  Results *v = view();
+  List v = view();
   size_t *i = &pos[tab];
   switch (c) {
+  case 'Q':
+    toggle_queue();
+    break;
+  case 'a':
+  case 'p':
+    if (v.count)
+      enqueue_track(v.tracks[*i], c == 'p');
+    break;
+  case 'n':
+    if (queue.count)
+      advance();
+    else
+      strcpy(notice, "Queue empty");
+    break;
+  case 'r':
+  case DELETE_KEY:
+    if (tab == QUEUE && v.count)
+      remove_entry(*i);
+    break;
+  case 'C':
+    if (tab == QUEUE) {
+      queue.count = queue.picks = pos[QUEUE] = 0;
+      strcpy(notice, "Queue cleared");
+    }
+    break;
   case 'd':
     if (download_active())
       strcpy(notice, "Download active - press D to cancel");
-    else if (v->count) {
-      choice = v->tracks[*i];
+    else if (v.count) {
+      choice = v.tracks[*i];
       const Track *now = playback_current();
       if (now && !strcmp(now->id, choice.id))
         choice = *now;
-      dialog = download_path(&choice, target, sizeof target);
+      dialog = download_defaults(&choice, folder, sizeof folder, filename,
+                                 sizeof filename);
+      edit_name = false;
+      cursor[0] = strlen(folder);
+      cursor[1] = strlen(filename);
+      *dialog_error = 0;
       if (!dialog)
         strcpy(notice, "Invalid library path");
     }
@@ -445,9 +663,11 @@ static void input(int c) {
   case ' ':
     playback_pause(!player.paused);
     break;
+  case LEFT:
   case '<':
     playback_seek(player.ms - 10000);
     break;
+  case RIGHT:
   case '>':
     playback_seek(player.ms + 10000);
     break;
@@ -474,8 +694,10 @@ static void input(int c) {
     strcpy(draft, query);
     break;
   case 9:
-    if (tab == SAVED)
-      tab = before_saved;
+    if (tab == QUEUE)
+      tab = before_queue == SAVED ? before_saved : before_queue;
+    else if (tab == SAVED)
+      toggle_queue();
     else {
       before_saved = tab;
       tab = SAVED;
@@ -487,8 +709,8 @@ static void input(int c) {
     break;
   case 'G':
   case END:
-    if (v->count)
-      *i = v->count - 1;
+    if (v.count)
+      *i = v.count - 1;
     break;
   case 'k':
   case UP:
@@ -497,25 +719,25 @@ static void input(int c) {
     break;
   case 'j':
   case DOWN:
-    if (*i + 1 < v->count)
+    if (*i + 1 < v.count)
       (*i)++;
     break;
   case PGUP:
     *i = *i > (size_t)page ? *i - page : 0;
     break;
   case PGDOWN:
-    if (v->count)
-      *i = *i + page < v->count ? *i + page : v->count - 1;
+    if (v.count)
+      *i = *i + page < v.count ? *i + page : v.count - 1;
     break;
   case 13:
   case 10:
-    if (v->count)
+    if (v.count)
       play_selection();
     break;
   case 's':
-    if (!v->count)
+    if (!v.count)
       break;
-    Track *t = &v->tracks[*i];
+    Track *t = &v.tracks[*i];
     size_t j = index_saved(t);
     if (j < saved.count) {
       saved.count--;
@@ -547,7 +769,7 @@ static int interactive(void) {
   if (enter())
     return 1;
   bool dirty = true;
-  mpris_init();
+  mpris_init(advance);
   if (songs.count)
     open_song(&songs.tracks[0]);
   else if (start_local)
@@ -575,7 +797,7 @@ static int interactive(void) {
         advance();
       dirty = true;
     }
-    if (mpris_poll())
+    if (mpris_poll(queue.count > 0))
       dirty = true;
     if (dirty || resize) {
       resize = 0;

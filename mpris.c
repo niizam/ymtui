@@ -13,6 +13,8 @@
 static Track current;
 static Player last;
 static bool changed, ready;
+static bool has_next;
+static void (*next_track)(void);
 static void track_path(char path[80]) {
   snprintf(path, 80, PATH "/track/t%s", current.id);
   for (char *p = path; *p; p++)
@@ -78,6 +80,8 @@ static void value(Message *m, const char *name) {
                                 : "Playing");
   else if (!strcmp(name, "Metadata"))
     metadata(m);
+  else if (!strcmp(name, "CanGoNext"))
+    put32(m, has_next);
   else if (!strcmp(name, "Position"))
     put64(m, (uint64_t)player.ms * 1000);
   else if (!strcmp(name, "Volume")) {
@@ -131,7 +135,8 @@ static void introspect(Call *c) {
     strcat(xml, iface);
     strcat(xml, "'>");
     if (i)
-      strcat(xml, "<method name='Play'/><method name='Pause'/><method "
+      strcat(xml, "<method name='Next'/><method name='Play'/><method "
+                  "name='Pause'/><method "
                   "name='PlayPause'/><method name='Stop'/>"
                   "<method name='Seek'><arg type='x'/></method><method "
                   "name='SetPosition'><arg type='o'/><arg type='x'/></method>"
@@ -244,6 +249,10 @@ static void dispatch(Call *c) {
   } else if (*c->sig || c->body.n) {
     bus_error(c, ERROR "InvalidArgs");
     return;
+  } else if (!strcmp(name, "Next")) {
+    if (has_next)
+      next_track();
+    changed = true;
   } else if (!strcmp(name, "Stop")) {
     playback_stop();
     mpris_stop();
@@ -258,7 +267,10 @@ static void dispatch(Call *c) {
   }
   bus_reply(c, "", NULL);
 }
-void mpris_init(void) { bus_open(); }
+void mpris_init(void (*next)(void)) {
+  next_track = next;
+  bus_open();
+}
 void mpris_close(void) { bus_close(); }
 void mpris_set_track(const Track *track) {
   if (strcmp(track->id, current.id) ||
@@ -273,7 +285,11 @@ void mpris_stop(void) {
     changed = true;
   }
 }
-bool mpris_poll(void) {
+bool mpris_poll(bool can_next) {
+  if (has_next != can_next) {
+    has_next = can_next;
+    changed = true;
+  }
   bool connected = bus_poll(dispatch);
   if (connected && !ready)
     changed = true;

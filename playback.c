@@ -13,6 +13,10 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#define ID_ATTR "user.ymtui.video_id"
+#endif
 #include <unistd.h>
 
 typedef struct {
@@ -55,24 +59,37 @@ static bool scan(Results *list, const char *id, char *path) {
   struct dirent *entry;
   while ((entry = readdir(d))) {
     const char *name = entry->d_name, *ext = strrchr(name, '.');
-    if (!ext || strcmp(ext, ".webm") || ext - name < 14 || ext[-13] != '[' ||
-        ext[-1] != ']')
-      continue;
-    Track t = {0};
-    memcpy(t.id, ext - 12, 11);
-    if (strspn(t.id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
-                     "VWXYZ_-") != 11 ||
-        (id && strcmp(id, t.id)))
+    if (!ext || strcmp(ext, ".webm") || name == ext)
       continue;
     struct stat st;
     if (fstatat(directory, name, &st, AT_SYMLINK_NOFOLLOW) ||
         !S_ISREG(st.st_mode) || !st.st_size)
       continue;
+    Track t = {0};
+    bool tagged = ext - name >= 14 && ext[-13] == '[' && ext[-1] == ']';
+    bool attached = false;
+#ifdef __linux__
+    char full[PATH_MAX];
+    if (snprintf(full, sizeof full, "%s/%s", base, name) < (int)sizeof full &&
+        lgetxattr(full, ID_ATTR, t.id, 11) == 11) {
+      attached = true;
+      tagged = tagged && !memcmp(t.id, ext - 12, 11);
+    }
+#endif
+    if (!attached) {
+      if (!tagged)
+        continue;
+      memcpy(t.id, ext - 12, 11);
+    }
+    if (strspn(t.id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
+                     "VWXYZ_-") != 11 ||
+        (id && strcmp(id, t.id)))
+      continue;
     if (id) {
       found = snprintf(path, PATH_MAX, "%s/%s", base, name) < PATH_MAX;
       break;
     }
-    size_t len = (size_t)(ext - name) - 13;
+    size_t len = (size_t)(ext - name) - (tagged ? 13 : 0);
     while (len && name[len - 1] == ' ')
       len--;
     snprintf(t.title, sizeof t.title, "%.*s", (int)len, name);
@@ -433,7 +450,8 @@ static Job audio, download;
 static FILE *cache;
 static char temporary[PATH_MAX], destination[PATH_MAX];
 
-bool download_path(const Track *t, char *path, size_t size) {
+bool download_defaults(const Track *t, char *folder, size_t dirsize, char *name,
+                       size_t namesize) {
   const char *dir = library_dir();
   if (!dir)
     return false;
@@ -450,7 +468,8 @@ bool download_path(const Track *t, char *path, size_t size) {
       n--;
     stem[n] = 0;
   }
-  return snprintf(path, size, "%s/%s [%s].webm", dir, stem, t->id) < (int)size;
+  return snprintf(folder, dirsize, "%s", dir) < (int)dirsize &&
+         snprintf(name, namesize, "%s [%s].webm", stem, t->id) < (int)namesize;
 }
 
 static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
@@ -475,17 +494,24 @@ static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
     char path[PATH_MAX];
     bool save = job == &download;
     int input = fileno(file);
-    if (!save && scan(NULL, t->id, path)) {
-      input = open(path, O_RDONLY | O_NOFOLLOW);
-      if (input < 0) {
+    bool local = scan(NULL, t->id, path);
+    int source = -1;
+    if (local) {
+      source = open(path, O_RDONLY | O_NOFOLLOW);
+      if (source < 0) {
         dprintf(fd, "ERROR Cannot open local file\n");
         _exit(1);
       }
-    } else if (reuse) {
+    }
+    if (!save && local)
+      input = source;
+    else if (reuse || local) {
+      if (!local)
+        source = fileno(cache);
       char buffer[65536];
       off_t where = 0;
       ssize_t n;
-      while ((n = pread(fileno(cache), buffer, sizeof buffer, where)) > 0) {
+      while ((n = pread(source, buffer, sizeof buffer, where)) > 0) {
         if (fwrite(buffer, 1, (size_t)n, file) != (size_t)n)
           _exit(1);
         where += n;
@@ -535,19 +561,43 @@ void download_cancel(void) {
     unlink(temporary);
   *temporary = 0;
 }
-bool download_start(const Track *t, char *message, size_t size) {
-  if (!t || download_active())
-    return false;
-  char path[PATH_MAX];
-  if (scan(NULL, t->id, path)) {
-    snprintf(message, size, "Already in library");
+bool download_start(const Track *t, const char *dir, const char *name,
+                    char *message, size_t size) {
+  if (!t || download_active()) {
+    snprintf(message, size, "Download already active");
     return false;
   }
-  const char *dir = library_dir();
-  if (!dir || !download_path(t, destination, sizeof destination))
-    goto fail;
+  char path[PATH_MAX];
+  if (!*dir || !*name || strchr(name, '/') || !strcmp(name, ".") ||
+      !strcmp(name, "..") || !strcmp(name, ".webm")) {
+    snprintf(message, size, "Enter a folder and a valid filename");
+    return false;
+  }
   char folder[PATH_MAX];
-  if (snprintf(folder, sizeof folder, "%s", dir) >= (int)sizeof folder)
+  const char *home = getenv("HOME");
+  bool expand = dir[0] == '~' && (dir[1] == '/' || !dir[1]);
+  if (expand && (!home || !*home)) {
+    snprintf(message, size, "HOME is unavailable");
+    return false;
+  }
+  const char *dot = strrchr(name, '.');
+  const char *suffix = dot && !strcmp(dot, ".webm") ? "" : ".webm";
+  if (strlen(name) + strlen(suffix) > NAME_MAX ||
+      snprintf(folder, sizeof folder, "%s%s", expand ? home : "",
+               dir + expand) >= (int)sizeof folder ||
+      snprintf(destination, sizeof destination, "%s/%s%s", folder, name,
+               suffix) >= (int)sizeof destination ||
+      snprintf(path, sizeof path, "%s/.ymtui-XXXXXX", folder) >=
+          (int)sizeof path) {
+    snprintf(message, size, "Path or filename too long");
+    return false;
+  }
+  struct stat st;
+  if (!lstat(destination, &st)) {
+    snprintf(message, size, "File exists - choose another name");
+    return false;
+  }
+  if (errno != ENOENT)
     goto fail;
   for (char *p = folder + 1;; p++) {
     if (*p && *p != '/')
@@ -560,12 +610,14 @@ bool download_start(const Track *t, char *message, size_t size) {
     if (!c)
       break;
   }
-  if (snprintf(path, sizeof path, "%s/.ymtui-XXXXXX", dir) >= (int)sizeof path)
-    goto fail;
   int file = mkstemp(path);
   if (file < 0)
     goto fail;
   strcpy(temporary, path);
+#ifdef __linux__
+  // Retain the library association when a custom name omits the ID.
+  (void)fsetxattr(file, ID_ATTR, t->id, 11, 0);
+#endif
   FILE *out = fdopen(file, "w+b");
   if (!out) {
     close(file);
@@ -579,7 +631,7 @@ bool download_start(const Track *t, char *message, size_t size) {
   return true;
 fail:
   download_cancel();
-  snprintf(message, size, "Cannot create download in library");
+  snprintf(message, size, "Cannot create download - %s", strerror(errno));
   return false;
 }
 
@@ -663,7 +715,7 @@ static bool poll_job(Job *job, char *message, size_t size, bool *finished) {
     }
     if (!reported)
       snprintf(message, size, "%s",
-               save ? (ok ? "Saved to library" : "Download failed")
+               save ? (ok ? "Download saved" : "Download failed")
                     : (ok ? "Playback finished" : "Playback failed"));
     return true;
   }

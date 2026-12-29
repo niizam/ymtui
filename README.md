@@ -48,7 +48,8 @@ uses `DBUS_SESSION_BUS_ADDRESS` (filesystem or abstract Unix sockets),
 falling back to the user runtime directory when the address is unset.
 No systemd or D-Bus library is required. Without a session bus the
 terminal controls still work.
-Desktop players can pause, resume, stop, seek and adjust the volume.
+Desktop players can pause, resume, skip to the next track, stop, seek
+and adjust the volume.
 Metadata includes the title, artist, album, duration and the largest
 available thumbnail URL in `mpris:artUrl`. Files without artwork use
 the video ID for a default YouTube thumbnail URL. Your desktop decides whether
@@ -63,23 +64,44 @@ the 11-character video ID in filenames like `Artist - Title [video_id123].webm`.
 The native decoder supports mono and stereo Opus in WebM with one packet
 per block, as used by YouTube. MP3 and M4A files are skipped.
 
-Press `d` on a result to review its destination and Enter to save it.
+Press `d` to edit the folder and filename. Tab or Up/Down changes
+fields. Use Left/Right, Home/End, Backspace and Delete to edit, or
+Ctrl-U to clear the focused field. Enter saves and Esc cancels.
+Folders can be absolute, relative to the working directory, or start
+with `~/`. Missing directories are created. The filename gets a
+`.webm` suffix if omitted.
+
+The Local tab scans only the configured library directory. On Linux,
+ymtui also stores the video ID in the file's `user.ymtui.video_id`
+extended attribute when supported. Keep the default `[video_id]` suffix
+for recognition on filesystems that lack extended attributes.
+
 Saving runs independently of playback. Saving the playing track reuses
-the completed temporary download. The final file appears only after
+the completed temporary download. Saving a local track copies it.
+The final file appears only after
 the WebM index has been checked. Existing files are preserved. Quitting
 cancels any unfinished save. Opening Local refreshes the library.
 
-## Search and automatic playback
+## Queue and automatic playback
 
-Press Enter on a search result to play it and the remaining results in
-order. The queue keeps that search's order even when you browse Local,
-move the cursor or start another search. The highlight follows playback
-when you leave it on the playing song. Playback stops at the last result,
-on a playback error or when you stop it manually. Starting a track from
-Saved or Local replaces the queue and plays only that track.
+Press `p` to play the highlighted song next or `a` to append it to your
+picks. These keys leave the current track playing. Press `n` to skip to
+the first queued track, or start it if idle. Adding the same video again
+moves it to the new position. The queue holds up to 50 explicit picks.
+
+Press `Q` to see the upcoming order. Your picks (`+`) play first, followed
+by automatic search results (`*`). Enter plays one entry immediately
+and leaves the others in order. Press `r` to remove one or `C` to clear
+all upcoming tracks. Stopping playback keeps the queue until you quit.
+
+Starting a song from Songs replaces the automatic part with the search
+results following that song. Starting from Saved or Local clears the
+automatic part. Both keep your explicit picks. Browsing or running
+another search leaves the queue intact. The highlight follows playback
+when you leave it on the playing song.
 
 Press `l` to open Local and `l` again to return to Songs. Each view keeps
-its selection. Tab opens Saved and returns to the previous view.
+its selection. Tab cycles through Saved, Queue and the original view.
 
 ## Keys
 
@@ -89,6 +111,12 @@ With no initial query, ymtui starts in the search field.
 | --- | --- |
 | / | Edit the last submitted query with the cursor at the end |
 | Enter | Submit the query or play the highlighted song |
+| p | Play the highlighted song next |
+| a | Append to your picks |
+| n | Start the next queued track immediately |
+| Q | Toggle the Queue tab |
+| r or Delete | Remove the highlighted queue entry |
+| C | Clear upcoming tracks while viewing Queue |
 | l | Switch between local downloads and search results |
 | Space | Pause or resume |
 | Left, Right or `<`, `>` | Seek back or forward 10 seconds |
@@ -102,7 +130,7 @@ With no initial query, ymtui starts in the search field.
 | Page Up, Page Down | Move by one screen |
 | g, G | Jump to first or last |
 | s | Save or remove the highlighted song |
-| Tab | Open Saved or return to the previous view |
+| Tab | Cycle through Saved, Queue and the previous view |
 | q | Quit while browsing |
 | Ctrl-C | Quit from either mode |
 

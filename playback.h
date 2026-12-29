@@ -14,8 +14,10 @@ extern Player player;
 void playback_pause(bool value);
 void playback_seek(int ms);
 void playback_volume(int volume);
-bool download_path(const Track *t, char *path, size_t size);
-bool download_start(const Track *t, char *message, size_t size);
+bool download_defaults(const Track *t, char *dir, size_t dirsize, char *name,
+                       size_t namesize);
+bool download_start(const Track *t, const char *folder, const char *name,
+                    char *message, size_t size);
 bool download_active(void);
 void download_cancel(void);
 void playback_library(Results *tracks);
