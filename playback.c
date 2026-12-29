@@ -186,10 +186,12 @@ static char *watch_visitor(CURL *curl, const char *id) {
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "              \
   "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
-static int player_url(const char *id, char **url, char error[192]) {
+typedef enum { FETCH_OK, FETCH_FAILED, FETCH_FORBIDDEN } FetchResult;
+
+static FetchResult player_url(const char *id, char **url, char error[192]) {
   CURL *curl = curl_easy_init();
   if (!curl)
-    return -1;
+    return FETCH_FAILED;
   struct curl_slist *headers =
       curl_slist_append(NULL, "Accept-Language: en-US,en;q=0.9");
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -226,7 +228,7 @@ static int player_url(const char *id, char **url, char error[192]) {
     free(visitor);
     curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
-    return -1;
+    return FETCH_FAILED;
   }
   if (visitor) {
     char header[2100];
@@ -249,11 +251,12 @@ static int player_url(const char *id, char **url, char error[192]) {
       "https://www.youtube.com/youtubei/v1/player?"
       "key=AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8&prettyPrint=false");
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
+  long status = 0;
   for (int attempt = 0; attempt < 3; attempt++) {
     Buffer response = {0};
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     CURLcode code = curl_easy_perform(curl);
-    long status = 0;
+    status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
     if (code == CURLE_OK && status == 200)
       *url = find_url(response.data ? response.data : "", error);
@@ -263,7 +266,7 @@ static int player_url(const char *id, char **url, char error[192]) {
     else
       snprintf(error, 192, "Player returned HTTP %ld", status);
     free(response.data);
-    if (code == CURLE_OK && status != 429 && status < 500)
+    if (status == 403 || (code == CURLE_OK && status != 429 && status < 500))
       break;
     if (attempt < 2)
       sleep(1u << attempt);
@@ -271,7 +274,9 @@ static int player_url(const char *id, char **url, char error[192]) {
   curl_easy_cleanup(curl);
   curl_slist_free_all(headers);
   free(body);
-  return *url ? 0 : -1;
+  if (status == 403)
+    return FETCH_FORBIDDEN;
+  return *url ? FETCH_OK : FETCH_FAILED;
 }
 
 typedef struct {
@@ -294,15 +299,23 @@ static int progress(void *opaque, curl_off_t total, curl_off_t now,
   return 0;
 }
 
+static bool restart_file(FILE *out, int fd) {
+  if (fflush(out) || ftruncate(fileno(out), 0) || fseeko(out, 0, SEEK_SET)) {
+    dprintf(fd, "ERROR Cannot restart download - %s\n", strerror(errno));
+    return false;
+  }
+  return true;
+}
+
 // Keep one connection across 4 MiB requests. Never append a direct response
 // to a partially successful series of ranges.
-static bool transfer(const char *url, int fd, FILE *out) {
+static FetchResult transfer(const char *url, int fd, FILE *out, bool ranged) {
   CURL *curl = curl_easy_init();
   size_t capacity = strlen(url) + 80;
   char *range = malloc(capacity);
   struct curl_slist *headers =
       curl_slist_append(NULL, "Origin: https://www.youtube.com");
-  bool ok = false;
+  FetchResult result = FETCH_FAILED;
   if (!curl || !range || !headers)
     goto done;
   Progress p = {fd, -1, 0};
@@ -319,7 +332,6 @@ static bool transfer(const char *url, int fd, FILE *out) {
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
   curl_easy_setopt(curl, CURLOPT_LOW_SPEED_TIME, 20L);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-  bool ranged = expected > 0;
   for (;;) {
     long long length = expected - p.base;
     if (length > 4194304)
@@ -331,12 +343,9 @@ static bool transfer(const char *url, int fd, FILE *out) {
     CURLcode code = curl_easy_perform(curl);
     long status = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    if (ranged && status == 403) {
-      if (fflush(out) || ftruncate(fileno(out), 0) || fseeko(out, 0, SEEK_SET))
-        break;
-      p.base = 0;
-      ranged = false;
-      continue;
+    if (status == 403) {
+      result = FETCH_FORBIDDEN;
+      break;
     }
     if (code != CURLE_OK || (status != 200 && status != 206)) {
       dprintf(fd, "ERROR Download HTTP %ld - %s\n", status,
@@ -349,8 +358,9 @@ static bool transfer(const char *url, int fd, FILE *out) {
       break;
     }
     if (!ranged || written == expected) {
-      ok = (!expected || written == expected) && !fflush(out);
-      if (!ok)
+      if ((!expected || written == expected) && !fflush(out))
+        result = FETCH_OK;
+      else
         dprintf(fd, "ERROR Incomplete download\n");
       break;
     }
@@ -363,20 +373,55 @@ done:
     curl_easy_cleanup(curl);
   curl_slist_free_all(headers);
   free(range);
-  return ok;
+  return result;
 }
 
 static bool fetch(const Track *track, int fd, FILE *out) {
-  char *url = NULL, error[192] = "Cannot initialize player";
-  if (player_url(track->id, &url, error) < 0) {
-    dprintf(fd, "ERROR %s\n", error);
-    return false;
+  enum { RETRIES = 3 };
+  char *url = NULL;
+  bool ranges = true;
+  for (int attempt = 0; attempt <= RETRIES; attempt++) {
+    if (attempt) {
+      if (!restart_file(out, fd)) {
+        free(url);
+        return false;
+      }
+      dprintf(fd, "HTTP 403 - %s (retry %d/%d)\n",
+              url ? "full stream" : "refreshing stream", attempt, RETRIES);
+      sleep(1u << (attempt - 1));
+    }
+    if (!url) {
+      expected = 0;
+      details = (Track){0};
+      char error[192] = "Cannot initialize player";
+      FetchResult result = player_url(track->id, &url, error);
+      if (result == FETCH_FAILED) {
+        dprintf(fd, "ERROR %s\n", error);
+        return false;
+      }
+      if (result == FETCH_FORBIDDEN)
+        continue;
+    }
+    // A rejected range spends one retry on the unmodified URL. All
+    // subsequent 403s request a fresh URL within the same retry budget.
+    bool ranged = ranges && expected > 0;
+    FetchResult result = transfer(url, fd, out, ranged);
+    if (result == FETCH_FORBIDDEN && ranged) {
+      ranges = false;
+      continue;
+    }
+    free(url);
+    url = NULL;
+    if (result == FETCH_FORBIDDEN)
+      continue;
+    if (result == FETCH_OK &&
+        (!*track->thumbnail || !strcmp(track->id, track->title)))
+      send(fd, &details, sizeof details, MSG_NOSIGNAL);
+    return result == FETCH_OK;
   }
-  if (!*track->thumbnail || !strcmp(track->id, track->title))
-    send(fd, &details, sizeof details, MSG_NOSIGNAL);
-  bool ok = transfer(url, fd, out);
   free(url);
-  return ok;
+  dprintf(fd, "ERROR HTTP 403 - access denied after %d retries\n", RETRIES);
+  return false;
 }
 
 typedef struct {

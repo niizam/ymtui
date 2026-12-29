@@ -471,7 +471,7 @@ static void input(int c) {
     break;
   case '/':
     editing = true;
-    *draft = 0;
+    strcpy(draft, query);
     break;
   case 9:
     if (tab == SAVED)

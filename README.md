@@ -87,7 +87,7 @@ With no initial query, ymtui starts in the search field.
 
 | Key | Action |
 | --- | --- |
-| / | Start a fresh query |
+| / | Edit the last submitted query with the cursor at the end |
 | Enter | Submit the query or play the highlighted song |
 | l | Switch between local downloads and search results |
 | Space | Pause or resume |
@@ -130,7 +130,10 @@ standard error and return status 1.
 - The player downloads the entire selected Opus stream before playback.
   With a known size it requests 4 MiB ranges. HTTP 403 on a range causes a
   restart from byte zero using the original URL. Unknown sizes use a
-  single request. The worker indexes WebM packets, decodes them with
+  single request. A 403 from the player or full stream requests a fresh
+  URL. Playback and background downloads each allow three retries per
+  track, including the full-stream fallback, with waits of 1, 2 and 4
+  seconds. The worker indexes WebM packets, decodes them with
   libopus at 48 kHz and queues stereo PCM in a miniaudio ring buffer.
   Seeking decodes up to
   the target from an earlier packet to restore decoder state.
