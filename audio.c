@@ -1,8 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
+#include "output.h"
 #include "playback.h"
-#include <SDL2/SDL.h>
 #include <limits.h>
 #include <opus/opus.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,16 +170,55 @@ static size_t preroll(Stream *s, int64_t target) {
   return lo;
 }
 
+// The device consumes the ring on its audio thread. miniaudio's ring data
+// source pads an underrun with silence. Decoding and IPC stay in the worker.
+static void render_pcm(ma_device *device, void *out, const void *in,
+                       ma_uint32 frames) {
+  (void)in;
+  ma_data_source_read_pcm_frames(device->pUserData, out, frames, NULL);
+}
+
+static bool queue_pcm(ma_pcm_rb *ring, const int16_t *samples,
+                      ma_uint32 frames) {
+  while (frames) {
+    ma_uint32 count = frames;
+    void *dst;
+    if (ma_pcm_rb_acquire_write(ring, &count, &dst) != MA_SUCCESS || !count)
+      return false;
+    memcpy(dst, samples, count * 2 * sizeof *samples);
+    if (ma_pcm_rb_commit_write(ring, count) != MA_SUCCESS)
+      return false;
+    samples += count * 2;
+    frames -= count;
+  }
+  return true;
+}
+
 static bool play(Stream *s, int fd, int volume) {
   OpusDecoder *decoder = opus_decoder_create(48000, 2, NULL);
   if (!decoder)
     return false;
   opus_decoder_ctl(decoder, OPUS_SET_GAIN(s->gain));
-  SDL_AudioSpec spec = {
-      .freq = 48000, .format = AUDIO_S16SYS, .channels = 2, .samples = 1024};
-  SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &spec, NULL, 0);
-  if (!dev) {
-    dprintf(fd, "ERROR Audio device - %.160s\n", SDL_GetError());
+  // Room for 100 ms of queued audio plus a maximum 120 ms Opus packet.
+  ma_pcm_rb ring;
+  if (ma_pcm_rb_init(ma_format_s16, 2, 16384, NULL, NULL, &ring) !=
+      MA_SUCCESS) {
+    dprintf(fd, "ERROR Cannot allocate audio queue\n");
+    opus_decoder_destroy(decoder);
+    return false;
+  }
+  ma_device_config config = ma_device_config_init(ma_device_type_playback);
+  config.playback.format = ma_format_s16;
+  config.playback.channels = 2;
+  config.sampleRate = 48000;
+  config.periodSizeInFrames = 480;
+  config.dataCallback = render_pcm;
+  config.pUserData = &ring;
+  ma_device dev;
+  ma_result result = ma_device_init(NULL, &config, &dev);
+  if (result != MA_SUCCESS) {
+    dprintf(fd, "ERROR Audio device - %.160s\n", ma_result_description(result));
+    ma_pcm_rb_uninit(&ring);
     opus_decoder_destroy(decoder);
     return false;
   }
@@ -186,9 +226,11 @@ static bool play(Stream *s, int fd, int volume) {
   size_t i = 0;
   bool paused = false, ok = true;
   int last = -1;
-  SDL_PauseAudioDevice(dev, 0);
-  for (;;) {
-    int64_t pos = written - SDL_GetQueuedAudioSize(dev) / 4;
+  struct pollfd control = {fd, POLLIN, 0};
+  ma_device_set_master_volume(&dev, volume / 100.0f);
+  result = ma_device_start(&dev);
+  while (result == MA_SUCCESS) {
+    int64_t pos = written - ma_pcm_rb_available_read(&ring);
     char command[64];
     ssize_t len = recv(fd, command, sizeof command - 1, MSG_DONTWAIT);
     if (!len)
@@ -198,11 +240,13 @@ static bool play(Stream *s, int fd, int volume) {
       long v = strtol(command + 1, NULL, 10);
       switch (command[0]) {
       case 'V':
-        volume = (int)v;
+        result = ma_device_set_master_volume(&dev, (float)v / 100.0f);
         break;
       case 'P':
-        paused = v != 0;
-        SDL_PauseAudioDevice(dev, paused);
+        if (paused != (v != 0)) {
+          paused = v != 0;
+          result = paused ? ma_device_stop(&dev) : ma_device_start(&dev);
+        }
         break;
       case 'S':
         target = s->skip + (int64_t)v * 48;
@@ -210,10 +254,15 @@ static bool play(Stream *s, int fd, int volume) {
           target = s->skip;
         if (target > s->frames)
           target = s->frames;
-        SDL_ClearQueuedAudio(dev);
+        // Reset both ring cursors only while the callback is stopped.
+        if (!paused && (result = ma_device_stop(&dev)) != MA_SUCCESS)
+          break;
+        ma_pcm_rb_reset(&ring);
         opus_decoder_ctl(decoder, OPUS_RESET_STATE);
         i = preroll(s, target);
         written = target;
+        if (!paused)
+          result = ma_device_start(&dev);
         break;
       }
       last = -1;
@@ -226,15 +275,15 @@ static bool play(Stream *s, int fd, int volume) {
       last = ms;
     }
     if (paused || written - pos >= 4800) {
-      SDL_Delay(10);
+      poll(&control, 1, paused ? 100 : 10);
       continue;
     }
     if (i >= s->count) {
       if (written == pos) {
-        SDL_Delay(50);
+        poll(NULL, 0, 50);
         break;
       }
-      SDL_Delay(10);
+      poll(&control, 1, 10);
       continue;
     }
     Packet *p = &s->packets[i++];
@@ -249,16 +298,19 @@ static bool play(Stream *s, int fd, int volume) {
     if (p->start + n <= target)
       continue;
     int offset = target > p->start ? (int)(target - p->start) : 0;
-    for (int j = offset * 2; j < 2 * n; j++)
-      samples[j] = (int16_t)(samples[j] * volume / 100);
-    if (SDL_QueueAudio(dev, samples + offset * 2, (n - offset) * 4) < 0) {
+    if (!queue_pcm(&ring, samples + offset * 2, (ma_uint32)(n - offset))) {
       ok = false;
       break;
     }
     written = p->start + n;
   }
-  SDL_CloseAudioDevice(dev);
+  ma_device_uninit(&dev);
+  ma_pcm_rb_uninit(&ring);
   opus_decoder_destroy(decoder);
+  if (result != MA_SUCCESS) {
+    dprintf(fd, "ERROR Audio device - %.160s\n", ma_result_description(result));
+    return false;
+  }
   if (!ok)
     dprintf(fd, "ERROR Opus playback failed\n");
   return ok;
@@ -277,14 +329,8 @@ bool audio_run(int file, int fd, int volume, bool validate_only) {
   bool ok = index_webm(&s, (Bytes){data, data + size}, 0) && s.frames > s.skip;
   if (!ok)
     dprintf(fd, "ERROR Unsupported or incomplete Opus/WebM\n");
-  else if (!validate_only) {
-    if (SDL_Init(SDL_INIT_AUDIO)) {
-      dprintf(fd, "ERROR Audio initialization - %.160s\n", SDL_GetError());
-      ok = false;
-    } else
-      ok = play(&s, fd, volume);
-    SDL_Quit();
-  }
+  else if (!validate_only)
+    ok = play(&s, fd, volume);
   free(s.packets);
   munmap(data, size);
   return ok;

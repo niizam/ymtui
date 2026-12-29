@@ -16,9 +16,12 @@ main.o mpris.o: mpris.h
 mpris.o bus.o: bus.h
 engine.o playback.o json.o test.o: json.h
 json.o: vendor/hojson.h
+output.o audio.o: output.h vendor/miniaudio.h
 
-ymtui: main.o engine.o playback.o mpris.o audio.o bus.o json.o
-	$(CC) $(LDFLAGS) -o $@ main.o engine.o playback.o mpris.o audio.o bus.o json.o $(LDLIBS) -lopus -lSDL2
+OBJECTS = main.o engine.o playback.o mpris.o audio.o output.o bus.o json.o
+
+ymtui: $(OBJECTS)
+	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) -lopus -lm -ldl -pthread
 
 test_engine: test.o engine.o json.o
 	$(CC) $(LDFLAGS) -o $@ test.o engine.o json.o $(LDLIBS)
@@ -31,4 +34,4 @@ install: ymtui
 	cp ymtui "$(DESTDIR)$(PREFIX)/bin/ymtui"
 
 clean:
-	rm -f ymtui test_engine main.o engine.o playback.o mpris.o audio.o bus.o json.o test.o
+	rm -f ymtui test_engine $(OBJECTS) test.o

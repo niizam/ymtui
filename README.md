@@ -8,10 +8,18 @@ the service's reason.
 
 ## Build and run
 
-Use a C11 compiler, POSIX make or bmake, libcurl 7.66 or newer,
-libopus and SDL2 with their development headers. Clang is
+Use a C11 compiler, POSIX make or bmake, and the development headers
+for libcurl 7.66 or newer and libopus. Clang is
 the default. The interface uses termios and ANSI escape sequences directly.
 Use a UTF-8 locale and a terminal at least 42 columns wide and 10 rows tall.
+
+Audio output uses [miniaudio v0.11.26](https://github.com/mackron/miniaudio)
+from `vendor/miniaudio.h` (upstream Git blob
+`b8f61372d97c88b54b97227a5d1d60902726b8e4`). The header includes the
+public domain and MIT-0 license options. `output.c` compiles the
+implementation once. On Linux, miniaudio loads an available audio backend
+at runtime, such as PulseAudio (including PipeWire's PulseAudio service)
+or ALSA. A working audio device is required for playback.
 
 The repository includes [hojson](https://github.com/luphi/hojson/blob/main/hojson.h)
 in `vendor/hojson.h` under the 0BSD license. The original license is
@@ -123,7 +131,8 @@ standard error and return status 1.
   With a known size it requests 4 MiB ranges. HTTP 403 on a range causes a
   restart from byte zero using the original URL. Unknown sizes use a
   single request. The worker indexes WebM packets, decodes them with
-  libopus at 48 kHz and queues stereo PCM to SDL2. Seeking decodes up to
+  libopus at 48 kHz and queues stereo PCM in a miniaudio ring buffer.
+  Seeking decodes up to
   the target from an earlier packet to restore decoder state.
 - The web client's search endpoint is unofficial. Changes to the client
   version, song filter or response structure may require updating `engine.c`
