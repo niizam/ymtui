@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "mpris.h"
 #include "playback.h"
+#include "views.h"
 #include "watch.h"
 #include <curl/curl.h>
 #include <errno.h>
@@ -27,8 +28,7 @@
 static Results songs, saved, downloads;
 // Explicit picks precede the web client's Up next queue, then recommendations.
 static Queue queue;
-enum View { SONGS, SAVED, LOCAL, QUEUE, LYRICS };
-static enum View tab, before_saved, before_queue;
+static Views views;
 static size_t pos[5];
 // The watch queue request belongs to the track the user started last.
 static char watch_seed[12];
@@ -122,19 +122,19 @@ typedef struct {
   size_t count;
 } List;
 static List view(void) {
-  if (tab == QUEUE)
+  if (views.current == QUEUE)
     return (List){queue.tracks, queue.count};
-  if (tab == LYRICS)
+  if (views.current == LYRICS)
     return (List){NULL, 0};
-  Results *r = tab == LOCAL ? &downloads : tab == SAVED ? &saved : &songs;
+  Results *r = views.current == LOCAL ? &downloads : views.current == SAVED ? &saved : &songs;
   return (List){r->tracks, r->count};
 }
 static void toggle_local(void) {
-  if (tab == LOCAL) {
-    tab = SONGS;
+  if (views.current == LOCAL) {
+    views.current = SONGS;
     return;
   }
-  tab = LOCAL;
+  views.current = LOCAL;
   playback_library(&downloads);
   if (pos[LOCAL] >= downloads.count)
     pos[LOCAL] = downloads.count ? downloads.count - 1 : 0;
@@ -249,31 +249,31 @@ static void draw(void) {
     return;
   }
   List v = view();
-  size_t cur = pos[tab], first = cur / (size_t)page * page;
+  size_t cur = pos[views.current], first = cur / (size_t)page * page;
   line(1);
   style(RED);
   printf(" ymtui ");
-  style(tab == SONGS ? BOLD : DIM);
-  printf("%cSongs %zu ", tab == SONGS ? '>' : ' ', songs.count);
-  style(tab == SAVED ? BOLD : DIM);
-  printf("%cSaved %zu ", tab == SAVED ? '>' : ' ', saved.count);
-  style(tab == LOCAL ? BOLD : DIM);
-  printf("%cLocal", tab == LOCAL ? '>' : ' ');
-  style(tab == QUEUE ? BOLD : DIM);
-  printf(" %cQueue", tab == QUEUE ? '>' : ' ');
+  style(views.current == SONGS ? BOLD : DIM);
+  printf("%cSongs %zu ", views.current == SONGS ? '>' : ' ', songs.count);
+  style(views.current == SAVED ? BOLD : DIM);
+  printf("%cSaved %zu ", views.current == SAVED ? '>' : ' ', saved.count);
+  style(views.current == LOCAL ? BOLD : DIM);
+  printf("%cLocal", views.current == LOCAL ? '>' : ' ');
+  style(views.current == QUEUE ? BOLD : DIM);
+  printf(" %cQueue", views.current == QUEUE ? '>' : ' ');
   if (cols >= 47)
     printf(" %zu", queue.count);
-  style(tab == LYRICS ? BOLD : DIM);
-  printf(" %cLyrics", tab == LYRICS ? '>' : ' ');
+  style(views.current == LYRICS ? BOLD : DIM);
+  printf(" %cLyrics", views.current == LYRICS ? '>' : ' ');
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
   const char *s = editing        ? draft
-                  : tab == QUEUE ? "Up next   + queued   * Up next   ~ recommended"
-                  : tab == LYRICS ? "Lyrics of the current track"
-                  : tab == LOCAL ? "Local downloads"
-                  : tab == SAVED ? "Saved songs"
+                  : views.current == QUEUE ? "Up next   + queued   * Up next   ~ recommended"
+                  : views.current == LYRICS ? "Lyrics of the current track"
+                  : views.current == LOCAL ? "Local downloads"
+                  : views.current == SAVED ? "Saved songs"
                                  : query;
   if (!*s && !editing) {
     style(DIM);
@@ -301,7 +301,7 @@ static void draw(void) {
       album = cols >= 100 ? left / 4 : 0, title = left - artist - album;
   line(3);
   style(DIM);
-  if (tab == LYRICS) {
+  if (views.current == LYRICS) {
     const Track *now = playback_current();
     printf("  ");
     field(now ? now->title : *lyrics_id ? lyrics_id : "Nothing playing", cols - 3);
@@ -312,19 +312,19 @@ static void draw(void) {
     field("ALBUM", album);
     printf("TIME");
   }
-  if (tab == LYRICS)
+  if (views.current == LYRICS)
     draw_lyrics();
-  for (int i = 0; tab != LYRICS && i < page; i++) {
+  for (int i = 0; views.current != LYRICS && i < page; i++) {
     line(i + 4);
     size_t k = first + i;
     if (k >= v.count) {
       if (i == 0) {
         style(DIM);
         printf("  ");
-        field(tab == QUEUE   ? (watch_pending() ? "Loading the Up next queue..."
+        field(views.current == QUEUE   ? (watch_pending() ? "Loading the Up next queue..."
                                : "Nothing queued. Press a on a song to add it.")
-              : tab == SAVED ? "Press s on a song to save it."
-              : tab == LOCAL ? "No downloads found in YMTUI_LIBRARY"
+              : views.current == SAVED ? "Press s on a song to save it."
+              : views.current == LOCAL ? "No downloads found in YMTUI_LIBRARY"
               : searching()  ? "Searching YouTube Music..."
               : *songs.error ? songs.error
               : *query       ? "No songs found. Try another search."
@@ -336,7 +336,7 @@ static void draw(void) {
     Track *t = &v.tracks[k];
     if (k == cur)
       style(SELECT);
-    printf(" %c  ", tab == QUEUE ? (k < queue.picks         ? '+'
+    printf(" %c  ", views.current == QUEUE ? (k < queue.picks         ? '+'
                                     : k < queue.queued ? '*'
                                                        : '~')
                     : index_saved(t) < saved.count ? '*'
@@ -409,9 +409,9 @@ static void draw(void) {
   printf("  ");
   field(
       editing ? "Enter search   Esc cancel   ^U clear"
-      : tab == LYRICS
-          ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  Tab next view"
-      : tab == QUEUE
+      : views.current == LYRICS
+          ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  L or Tab back"
+      : views.current == QUEUE
           ? "Enter play  p first  r remove  Q back  n next  C clear  d download"
           : "p play next  a add  Q queue  n skip  d download  l local  s save  "
             "Tab saved",
@@ -481,7 +481,7 @@ static void draw(void) {
   fflush(stdout);
 }
 static void search(void) {
-  tab = SONGS;
+  views.current = SONGS;
   pos[SONGS] = 0;
   editing = false;
   start_search(query, &songs);
@@ -534,7 +534,7 @@ static void enqueue_track(Track t, bool first) {
   queue.picks++;
   queue.queued++;
   queue.count++;
-  pos[QUEUE] = tab == QUEUE ? i : 0;
+  pos[QUEUE] = views.current == QUEUE ? i : 0;
   snprintf(notice, sizeof notice, "%s  %.210s",
            first ? "Playing next" : "Queued", t.title);
 }
@@ -555,13 +555,13 @@ static void load_watch(const Track *t) {
     watch_failed = true;
 }
 static void play_selection(void) {
-  if (tab == QUEUE) {
+  if (views.current == QUEUE) {
     play_entry(pos[QUEUE]);
     return;
   }
-  if (tab == LYRICS || !view().count)
+  if (views.current == LYRICS || !view().count)
     return;
-  Track t = view().tracks[pos[tab]];
+  Track t = view().tracks[pos[views.current]];
   load_watch(&t);
   open_song(&t);
 }
@@ -589,14 +589,7 @@ static void advance(void) {
     }
   }
 }
-static void toggle_queue(void) {
-  if (tab == QUEUE)
-    tab = before_queue;
-  else {
-    before_queue = tab;
-    tab = QUEUE;
-  }
-}
+static void toggle_queue(void) { views_queue(&views); }
 enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN, LEFT, RIGHT, DELETE_KEY };
 static int key(void) {
   unsigned char c;
@@ -746,8 +739,8 @@ static void input(int c) {
     return;
   }
   List v = view();
-  size_t *i = &pos[tab];
-  if (tab == LYRICS) {
+  size_t *i = &pos[views.current];
+  if (views.current == LYRICS) {
     size_t last = lyric_rows > (size_t)page ? lyric_rows - (size_t)page : 0;
     switch (c) {
     case 'j':
@@ -787,6 +780,9 @@ static void input(int c) {
   case 'Q':
     toggle_queue();
     break;
+  case 'L':
+    views_lyrics(&views);
+    break;
   case 'a':
   case 'p':
     if (v.count)
@@ -803,11 +799,11 @@ static void input(int c) {
     break;
   case 'r':
   case DELETE_KEY:
-    if (tab == QUEUE && v.count)
+    if (views.current == QUEUE && v.count)
       remove_entry(*i);
     break;
   case 'C':
-    if (tab == QUEUE) {
+    if (views.current == QUEUE) {
       queue.count = queue.picks = queue.queued = pos[QUEUE] = 0;
       watch_cancel();
       *watch_seed = 0;
@@ -874,20 +870,7 @@ static void input(int c) {
     strcpy(draft, query);
     break;
   case 9:
-    if (tab == LYRICS) {
-      tab = before_queue == LYRICS ? SONGS
-            : before_queue == SAVED ? before_saved
-                                    : before_queue;
-      if (tab == LYRICS)
-        tab = SONGS;
-    } else if (tab == QUEUE)
-      tab = LYRICS;
-    else if (tab == SAVED)
-      toggle_queue();
-    else {
-      before_saved = tab;
-      tab = SAVED;
-    }
+    views_cycle(&views);
     break;
   case 'g':
   case HOME:

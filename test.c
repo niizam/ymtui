@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "views.h"
 #include "watch.h"
 #include "json.h"
 #include <assert.h>
@@ -24,6 +25,7 @@
 
 static void watch_tests(void);
 static void queue_tests(void);
+static void view_tests(void);
 int main(void) {
   JsonDoc doc =
       json_parse("{\"title\":\"\\u00c9tude \\ud83c\\udfb5\","
@@ -60,6 +62,7 @@ int main(void) {
   assert(!strcmp(t->album, "Album") && !strcmp(t->duration, "1:02:03"));
   watch_tests();
   queue_tests();
+  view_tests();
   puts("engine tests passed");
 }
 
@@ -224,4 +227,68 @@ static void queue_tests(void) {
   // Without a started track nothing is recommended.
   assert(queue_next(&q, false, false, false, &phase, &related, played, 0,
                     &next) == QUEUE_STOP);
+}
+
+static void view_tests(void) {
+  const enum View origins[] = {SONGS, LOCAL};
+  for (size_t i = 0; i < 2; i++) {
+    enum View o = origins[i];
+    Views v = {.current = o};
+    views_cycle(&v);
+    assert(v.current == SAVED);
+    views_cycle(&v);
+    assert(v.current == QUEUE);
+    views_cycle(&v);
+    assert(v.current == LYRICS);
+    views_cycle(&v);
+    assert(v.current == o);
+
+    // Direct shortcut, followed by Tab.
+    views_lyrics(&v);
+    assert(v.current == LYRICS);
+    views_cycle(&v);
+    assert(v.current == o);
+    // Direct shortcut, toggled off.
+    views_lyrics(&v);
+    views_lyrics(&v);
+    assert(v.current == o);
+
+    views_queue(&v);
+    assert(v.current == QUEUE);
+    views_queue(&v);
+    assert(v.current == o);
+    views_queue(&v);
+    views_cycle(&v);
+    assert(v.current == LYRICS);
+    views_cycle(&v);
+    assert(v.current == o);
+
+    // Shortcuts from Saved, Queue and Lyrics keep the original view.
+    views_cycle(&v);
+    views_lyrics(&v);
+    assert(v.current == LYRICS);
+    views_cycle(&v);
+    assert(v.current == o);
+    views_cycle(&v);
+    views_queue(&v);
+    assert(v.current == QUEUE);
+    views_queue(&v);
+    assert(v.current == SAVED);
+    views_queue(&v);
+    views_lyrics(&v);
+    assert(v.current == LYRICS);
+    views_queue(&v);
+    assert(v.current == QUEUE);
+    views_cycle(&v);
+    assert(v.current == LYRICS);
+    views_cycle(&v);
+    assert(v.current == o);
+
+    // Changing the underlying view changes where Tab returns.
+    enum View other = o == SONGS ? LOCAL : SONGS;
+    v.current = other;
+    views_lyrics(&v);
+    views_cycle(&v);
+    assert(v.current == other);
+  }
 }

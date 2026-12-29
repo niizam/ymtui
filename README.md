@@ -114,7 +114,9 @@ tab also discards the pending Up next queue and recommendations.
 
 ## Lyrics
 
-Tab cycles through Saved, Queue, Lyrics and the original view. The Lyrics
+Tab cycles through Saved, Queue, Lyrics and the original view. Press `L`
+to open Lyrics directly; press `L` again or Tab to return to the Songs or
+Local view you came from. The Lyrics
 tab shows the plain-text lyrics of the current track, as on the web
 client's Lyrics tab, fetched with `/youtubei/v1/browse` when the track
 starts. The source line, such as `Source: LyricFind`, follows the text.
@@ -136,6 +138,7 @@ With no initial query, ymtui starts in the search field.
 | a | Append to your picks |
 | n | Start the next queued track immediately |
 | Q | Toggle the Queue tab |
+| L | Toggle the Lyrics tab |
 | r or Delete | Remove the highlighted queue entry |
 | C | Clear upcoming tracks while viewing Queue |
 | l | Switch between local downloads and search results |

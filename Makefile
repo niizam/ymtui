@@ -13,6 +13,7 @@ all: ymtui
 main.o engine.o playback.o mpris.o test.o audio.o: engine.h
 main.o playback.o audio.o mpris.o: playback.h
 main.o watch.o: watch.h
+main.o test.o: views.h
 watch.o: json.h
 main.o mpris.o: mpris.h
 mpris.o bus.o: bus.h
