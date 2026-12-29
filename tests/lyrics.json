@@ -1,0 +1,96 @@
+{
+ "responseContext": {
+  "serviceTrackingParams": [
+   {
+    "service": "GFEEDBACK",
+    "params": [
+     {
+      "key": "browse_id",
+      "value": "MPLYt_JrECyN7IwMh-3"
+     },
+     {
+      "key": "browse_id_prefix",
+      "value": ""
+     },
+     {
+      "key": "has_unlimited_entitlement",
+      "value": "False"
+     },
+     {
+      "key": "logged_in",
+      "value": "0"
+     }
+    ]
+   },
+   {
+    "service": "CSI",
+    "params": [
+     {
+      "key": "c",
+      "value": "WEB_REMIX"
+     },
+     {
+      "key": "cver",
+      "value": "1.20261213.16.00"
+     },
+     {
+      "key": "yt_li",
+      "value": "0"
+     },
+     {
+      "key": "GetBrowseTrackLyricsPage_rid",
+      "value": "0x227051ec071c1500"
+     }
+    ]
+   },
+   {
+    "service": "ECATCHER",
+    "params": [
+     {
+      "key": "client.version",
+      "value": "1.20000101"
+     },
+     {
+      "key": "client.name",
+      "value": "WEB_REMIX"
+     }
+    ]
+   }
+  ],
+  "responseId": "IhMIm-qBwNv9mAMVzcc_BB01GRzv"
+ },
+ "contents": {
+  "sectionListRenderer": {
+   "contents": [
+    {
+     "musicDescriptionShelfRenderer": {
+      "description": {
+       "runs": [
+        {
+         "text": "手の平で崩れる　忘れ雪　夢語り\n往く旅人に せめて溶けぬ　『花』の揺り籠を\n\nもう　ひとりきり\n吐息が　響く廃域\n穢すように 足跡を残した\n\n胸に　棲みついた言葉は情熱を　奪われて溶け\n幾度　形を変えては　終わらない　夢を魅せる\n空舞い　地を流れ　天に焦がれる\n眠れぬ守り人の　声が 雪に消えた\n\n静謐な　黒き塔　嘯く樹氷が嗤う\n\n視界に　映すのは 風花\n仰げば墜ちる　綴る終末\n心刺す　慟哭\n\n雪に埋もれて視る夢で　逢いたいのは　君だけ\n吐息が　絡めば　消えゆく\n目覚めない　夢が欲しい　凍れる　朝月夜\n眩惑が手招く\n眠れ　永久に　溺れるまで 白の闇に\n\nほら　鐘がなる　終わりが　始まる合図\n耳を塞いでも　逃れぬ 赫き残響\n閉じた瞼に　残る銀花の影\n拭いきれないなら\n全てを　ねえ　終わらせて\n\n雪に埋もれて視る夢で　逢いたいのは　君だけ\n夜空に　舞う花のように　終わらない　夢を願う\n\n音が凪いで　静けさを纏う\n悲しみを殺して　翳る空を穿つ月よ\n旅立つ先を導いて　溶け往く夕月夜\n雪に埋もれて\n\n眠れ　永久に　溺れるまで\n凍る柩に沈みゆく 白の闇へ"
+        }
+       ]
+      },
+      "maxCollapsedLines": 0,
+      "maxExpandedLines": 0,
+      "onShowCommands": [
+       {
+        "clickTrackingParams": "CAIQ2fQEGAAiEwib6oHA2_2YAxXNxz8EHTUZHO_KAQTtRMNA",
+        "logLyricEventCommand": {
+         "serializedLyricInfo": "CgwwMDItMTkzMzIxNzMSD3RfSnJFQ3lON0l3TWgtMxgBIgwwMDItMTkzMzIxNzM="
+        }
+       }
+      ],
+      "footer": {
+       "runs": [
+        {
+         "text": "Source: LyricFind"
+        }
+       ]
+      }
+     }
+    }
+   ]
+  }
+ }
+}

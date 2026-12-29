@@ -90,18 +90,39 @@ the first queued track, or start it if idle. Adding the same video again
 moves it to the new position. The queue holds up to 50 explicit picks.
 
 Press `Q` to see the upcoming order. Your picks (`+`) play first, followed
-by automatic search results (`*`). Enter plays one entry immediately
-and leaves the others in order. Press `r` to remove one or `C` to clear
-all upcoming tracks. Stopping playback keeps the queue until you quit.
+by the Up next queue (`*`) and then recommendations (`~`). Enter plays one
+entry immediately and leaves the others in order. Press `r` to remove one
+or `C` to clear all upcoming tracks. Stopping playback keeps the queue
+until you quit.
 
-Starting a song from Songs replaces the automatic part with the search
-results following that song. Starting from Saved or Local clears the
-automatic part. Both keep your explicit picks. Browsing or running
-another search leaves the queue intact. The highlight follows playback
-when you leave it on the playing song.
+Starting a song from Songs, Saved or Local, or with `--video`, keeps your
+explicit picks and replaces the automatic part with the Up next queue that
+the YouTube Music web client builds for that song. ymtui sends the same two
+`/youtubei/v1/next` requests as the web client: one for the watch page,
+then one for the song's radio (`RDAMVM` plus the video ID) named by the
+automix entry. The first radio batch, about 50 tracks, becomes the Up next
+queue. Later radio batches are not fetched. Playing an entry from the
+Queue tab keeps the rest of the queue. The queue loads in the background,
+and if a track ends before it arrives, playback continues once it does.
+
+When the picks and the Up next queue are used up, ymtui continues with the
+recommendations from the song's Related tab, the "You might also like"
+songs fetched with `/youtubei/v1/browse`. Songs already played since you
+started the song are skipped. When the recommendations are used up too,
+playback stops. `n` and MPRIS Next follow the same order. `C` in the Queue
+tab also discards the pending Up next queue and recommendations.
+
+## Lyrics
+
+Tab cycles through Saved, Queue, Lyrics and the original view. The Lyrics
+tab shows the plain-text lyrics of the current track, as on the web
+client's Lyrics tab, fetched with `/youtubei/v1/browse` when the track
+starts. The source line, such as `Source: LyricFind`, follows the text.
+The tab says when lyrics are loading, unavailable or could not be loaded.
+Use `j`, `k`, Page Up, Page Down, `g` and `G` to scroll.
 
 Press `l` to open Local and `l` again to return to Songs. Each view keeps
-its selection. Tab cycles through Saved, Queue and the original view.
+its selection.
 
 ## Keys
 
@@ -130,7 +151,7 @@ With no initial query, ymtui starts in the search field.
 | Page Up, Page Down | Move by one screen |
 | g, G | Jump to first or last |
 | s | Save or remove the highlighted song |
-| Tab | Cycle through Saved, Queue and the previous view |
+| Tab | Cycle through Saved, Queue, Lyrics and the previous view |
 | q | Quit while browsing |
 | Ctrl-C | Quit from either mode |
 
@@ -173,4 +194,6 @@ standard error and return status 1.
 - libcurl's multi interface waits on network activity and keyboard input
   together. Submitting a new query cancels the previous request.
 - Pressing Enter again stops the current worker and starts the selected song.
-- `make check` runs offline parser tests against synthetic responses.
+- `make check` runs offline parser tests against synthetic responses and
+  trimmed sample responses in `tests/`, and checks the queue, recommendation
+  and stop order.

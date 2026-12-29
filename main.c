@@ -2,6 +2,7 @@
 #include "engine.h"
 #include "mpris.h"
 #include "playback.h"
+#include "watch.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <limits.h>
@@ -24,15 +25,20 @@
 #define SELECT "\033[1;97;48;5;24m"
 #define QUERY 512
 static Results songs, saved, downloads;
-// Explicit picks precede the remaining search results.
-static struct {
-  Track tracks[2 * LIMIT];
-  size_t count, picks;
-} queue;
-enum View { SONGS, SAVED, LOCAL, QUEUE };
+// Explicit picks precede the web client's Up next queue, then recommendations.
+static Queue queue;
+enum View { SONGS, SAVED, LOCAL, QUEUE, LYRICS };
 static enum View tab, before_saved, before_queue;
-static size_t pos[4], following;
-static unsigned generation, queue_generation;
+static size_t pos[5];
+// The watch queue request belongs to the track the user started last.
+static char watch_seed[12];
+static bool watch_failed, waiting, recommended_phase;
+static Watch loaded, lyrics;
+static char lyrics_id[12];
+static bool lyrics_failed;
+// Songs played since the user last started a track, to avoid repeats.
+static char played[LIMIT + 2 * WATCH_QUEUE_LIMIT][12];
+static size_t played_count;
 static bool editing, plain, start_local;
 static bool dialog;
 static Track choice;
@@ -118,6 +124,8 @@ typedef struct {
 static List view(void) {
   if (tab == QUEUE)
     return (List){queue.tracks, queue.count};
+  if (tab == LYRICS)
+    return (List){NULL, 0};
   Results *r = tab == LOCAL ? &downloads : tab == SAVED ? &saved : &songs;
   return (List){r->tracks, r->count};
 }
@@ -136,6 +144,95 @@ static size_t index_saved(const Track *t) {
     if (!strcmp(saved.tracks[i].id, t->id))
       return i;
   return saved.count;
+}
+// Lyrics are plain text; lay them out as display rows wrapped to the width.
+static size_t lyric_rows;
+static void draw_lyrics(void) {
+  const char *text = lyrics.lyrics;
+  const char *status = lyrics_pending() ? "Loading lyrics..."
+                       : !*lyrics_id    ? "Play a song to see its lyrics."
+                       : lyrics_failed  ? "Cannot load lyrics"
+                       : !text || !*text ? "No lyrics available"
+                                         : NULL;
+  int width = cols - 4;
+  size_t row = 0, top = pos[LYRICS];
+  lyric_rows = 0;
+  for (int i = 0; i < page; i++)
+    line(i + 4);
+  if (status) {
+    line(4);
+    style(DIM);
+    printf("  ");
+    field(status, cols - 3);
+    for (int i = 1; i < page; i++)
+      line(i + 4);
+    return;
+  }
+  while (*text) {
+    const char *end = strchr(text, '\n');
+    if (!end)
+      end = text + strlen(text);
+    do {
+      // Fit as many characters as the width allows, breaking at spaces.
+      const char *p = text, *space = NULL;
+      int used = 0;
+      while (p < end) {
+        wchar_t wc;
+        int n = mbtowc(&wc, p, (size_t)(end - p));
+        if (n <= 0) {
+          n = 1;
+          wc = L'?';
+        }
+        int w = wcwidth(wc);
+        if (w < 0)
+          w = 1;
+        if (used + w > width && p > text)
+          break;
+        if (wc == L' ')
+          space = p;
+        used += w;
+        p += n;
+      }
+      const char *cut = p < end && space && space > text ? space : p;
+      if (row >= top && row < top + (size_t)page) {
+        line((int)(row - top) + 4);
+        printf("  ");
+        const char *q = text;
+        while (q < cut) {
+          wchar_t wc;
+          int n = mbtowc(&wc, q, (size_t)(cut - q));
+          if (n <= 0 || (unsigned char)*q < 32 || *q == 127) {
+            n = n <= 0 ? 1 : n;
+            putchar(' ');
+          } else
+            fwrite(q, 1, (size_t)n, stdout);
+          q += n;
+        }
+      }
+      row++;
+      text = cut;
+      while (text < end && *text == ' ')
+        text++;
+    } while (text < end);
+    if (*text == '\n')
+      text++;
+    else if (!*text && end > text)
+      break;
+  }
+  if (*lyrics.source) {
+    if (row >= top && row < top + (size_t)page + 1) {
+      if (row + 1 >= top && row + 1 < top + (size_t)page) {
+        line((int)(row + 1 - top) + 4);
+        style(DIM);
+        printf("  ");
+        field(lyrics.source, cols - 3);
+      }
+    }
+    row += 2;
+  }
+  lyric_rows = row;
+  for (size_t i = row > top ? row - top : 0; i < (size_t)page; i++)
+    line((int)i + 4);
 }
 static void draw(void) {
   struct winsize ws = {0};
@@ -166,12 +263,15 @@ static void draw(void) {
   printf(" %cQueue", tab == QUEUE ? '>' : ' ');
   if (cols >= 47)
     printf(" %zu", queue.count);
+  style(tab == LYRICS ? BOLD : DIM);
+  printf(" %cLyrics", tab == LYRICS ? '>' : ' ');
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
   const char *s = editing        ? draft
-                  : tab == QUEUE ? "Up next   + queued   * autoplay"
+                  : tab == QUEUE ? "Up next   + queued   * Up next   ~ recommended"
+                  : tab == LYRICS ? "Lyrics of the current track"
                   : tab == LOCAL ? "Local downloads"
                   : tab == SAVED ? "Saved songs"
                                  : query;
@@ -201,19 +301,28 @@ static void draw(void) {
       album = cols >= 100 ? left / 4 : 0, title = left - artist - album;
   line(3);
   style(DIM);
-  printf("    ");
-  field("TITLE", title);
-  field("ARTIST", artist);
-  field("ALBUM", album);
-  printf("TIME");
-  for (int i = 0; i < page; i++) {
+  if (tab == LYRICS) {
+    const Track *now = playback_current();
+    printf("  ");
+    field(now ? now->title : *lyrics_id ? lyrics_id : "Nothing playing", cols - 3);
+  } else {
+    printf("    ");
+    field("TITLE", title);
+    field("ARTIST", artist);
+    field("ALBUM", album);
+    printf("TIME");
+  }
+  if (tab == LYRICS)
+    draw_lyrics();
+  for (int i = 0; tab != LYRICS && i < page; i++) {
     line(i + 4);
     size_t k = first + i;
     if (k >= v.count) {
       if (i == 0) {
         style(DIM);
         printf("  ");
-        field(tab == QUEUE   ? "Press a on a song to add it here."
+        field(tab == QUEUE   ? (watch_pending() ? "Loading the Up next queue..."
+                               : "Nothing queued. Press a on a song to add it.")
               : tab == SAVED ? "Press s on a song to save it."
               : tab == LOCAL ? "No downloads found in YMTUI_LIBRARY"
               : searching()  ? "Searching YouTube Music..."
@@ -227,7 +336,9 @@ static void draw(void) {
     Track *t = &v.tracks[k];
     if (k == cur)
       style(SELECT);
-    printf(" %c  ", tab == QUEUE ? (k < queue.picks ? '+' : '*')
+    printf(" %c  ", tab == QUEUE ? (k < queue.picks         ? '+'
+                                    : k < queue.queued ? '*'
+                                                       : '~')
                     : index_saved(t) < saved.count ? '*'
                                                    : ' ');
     field(t->title, title - 1);
@@ -298,6 +409,8 @@ static void draw(void) {
   printf("  ");
   field(
       editing ? "Enter search   Esc cancel   ^U clear"
+      : tab == LYRICS
+          ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  Tab next view"
       : tab == QUEUE
           ? "Enter play  p first  r remove  Q back  n next  C clear  d download"
           : "p play next  a add  Q queue  n skip  d download  l local  s save  "
@@ -369,12 +482,19 @@ static void draw(void) {
 }
 static void search(void) {
   tab = SONGS;
-  generation++;
   pos[SONGS] = 0;
   editing = false;
   start_search(query, &songs);
 }
 static void open_song(const Track *t) {
+  if (played_count < sizeof played / sizeof *played)
+    strcpy(played[played_count++], t->id);
+  if (strcmp(lyrics_id, t->id)) {
+    strcpy(lyrics_id, t->id);
+    watch_free(&lyrics);
+    lyrics_failed = !lyrics_start(t->id);
+    pos[LYRICS] = 0;
+  }
   mpris_stop();
   if (playback_start(t)) {
     strcpy(notice, "Looking for audio...");
@@ -393,6 +513,8 @@ static void remove_entry(size_t i) {
     return;
   if (i < queue.picks)
     queue.picks--;
+  if (i < queue.queued)
+    queue.queued--;
   queue.count--;
   memmove(queue.tracks + i, queue.tracks + i + 1,
           (queue.count - i) * sizeof(Track));
@@ -410,6 +532,7 @@ static void enqueue_track(Track t, bool first) {
   memmove(queue.tracks + i + 1, queue.tracks + i, (queue.count - i) * sizeof t);
   queue.tracks[i] = t;
   queue.picks++;
+  queue.queued++;
   queue.count++;
   pos[QUEUE] = tab == QUEUE ? i : 0;
   snprintf(notice, sizeof notice, "%s  %.210s",
@@ -418,39 +541,53 @@ static void enqueue_track(Track t, bool first) {
 static void play_entry(size_t i) {
   Track t = queue.tracks[i];
   remove_entry(i);
-  if (queue_generation == generation && following == pos[SONGS]) {
-    for (size_t j = 0; j < songs.count; j++) {
-      if (!strcmp(songs.tracks[j].id, t.id)) {
-        following = pos[SONGS] = j;
-        break;
-      }
-    }
-  }
   open_song(&t);
+}
+// Drop the automatic part and ask for the web client's queue of this track.
+static void load_watch(const Track *t) {
+  queue.count = queue.queued = queue.picks;
+  remove_entry(queued_index(t));
+  strcpy(watch_seed, t->id);
+  watch_failed = waiting = recommended_phase = false;
+  played_count = 0;
+  pos[QUEUE] = 0;
+  if (!watch_start(t->id))
+    watch_failed = true;
 }
 static void play_selection(void) {
   if (tab == QUEUE) {
     play_entry(pos[QUEUE]);
     return;
   }
+  if (tab == LYRICS || !view().count)
+    return;
   Track t = view().tracks[pos[tab]];
-  // Replace the automatic tail, preserving songs explicitly queued earlier.
-  queue.count = queue.picks;
-  remove_entry(queued_index(&t));
-  if (tab == SONGS) {
-    queue_generation = generation;
-    following = pos[SONGS];
-    for (size_t i = following + 1; i < songs.count; i++)
-      if (queued_index(&songs.tracks[i]) == queue.count)
-        queue.tracks[queue.count++] = songs.tracks[i];
-  } else
-    following = LIMIT;
-  pos[QUEUE] = 0;
+  load_watch(&t);
   open_song(&t);
 }
+// Shared by natural track ends, n and MPRIS Next.
 static void advance(void) {
-  if (queue.count)
+  Track next;
+  switch (queue_next(&queue, watch_pending(), watch_failed, *watch_seed != 0,
+                     &recommended_phase, &loaded.recommended, played,
+                     played_count, &next)) {
+  case QUEUE_WAIT:
+    waiting = true;
+    strcpy(notice, "Loading the Up next queue...");
+    break;
+  case QUEUE_PLAY:
+    waiting = false;
     play_entry(0);
+    break;
+  case QUEUE_STOP:
+    waiting = false;
+    if (*watch_seed) {
+      mpris_stop();
+      strcpy(notice, recommended_phase ? "Playback finished - queue and "
+                                         "recommendations ended"
+                                       : "Playback finished");
+    }
+  }
 }
 static void toggle_queue(void) {
   if (tab == QUEUE)
@@ -610,6 +747,42 @@ static void input(int c) {
   }
   List v = view();
   size_t *i = &pos[tab];
+  if (tab == LYRICS) {
+    size_t last = lyric_rows > (size_t)page ? lyric_rows - (size_t)page : 0;
+    switch (c) {
+    case 'j':
+    case DOWN:
+      if (*i < last)
+        (*i)++;
+      return;
+    case 'k':
+    case UP:
+      if (*i)
+        (*i)--;
+      return;
+    case PGDOWN:
+      *i = *i + (size_t)page < last ? *i + (size_t)page : last;
+      return;
+    case PGUP:
+      *i = *i > (size_t)page ? *i - (size_t)page : 0;
+      return;
+    case 'g':
+    case HOME:
+      *i = 0;
+      return;
+    case 'G':
+    case END:
+      *i = last;
+      return;
+    case 'a':
+    case 'p':
+    case 'd':
+    case 's':
+    case 13:
+    case 10:
+      return;
+    }
+  }
   switch (c) {
   case 'Q':
     toggle_queue();
@@ -620,9 +793,12 @@ static void input(int c) {
       enqueue_track(v.tracks[*i], c == 'p');
     break;
   case 'n':
-    if (queue.count)
+    if (queue.count || watch_pending() ||
+        (queue.queued == queue.count && !recommended_phase && *watch_seed &&
+         !watch_failed)) {
+      playback_stop();
       advance();
-    else
+    } else
       strcpy(notice, "Queue empty");
     break;
   case 'r':
@@ -632,7 +808,10 @@ static void input(int c) {
     break;
   case 'C':
     if (tab == QUEUE) {
-      queue.count = queue.picks = pos[QUEUE] = 0;
+      queue.count = queue.picks = queue.queued = pos[QUEUE] = 0;
+      watch_cancel();
+      *watch_seed = 0;
+      waiting = false;
       strcpy(notice, "Queue cleared");
     }
     break;
@@ -684,6 +863,7 @@ static void input(int c) {
   case 'x':
     playback_stop();
     mpris_stop();
+    waiting = false;
     strcpy(notice, "Stopped");
     break;
   case 'q':
@@ -694,8 +874,14 @@ static void input(int c) {
     strcpy(draft, query);
     break;
   case 9:
-    if (tab == QUEUE)
-      tab = before_queue == SAVED ? before_saved : before_queue;
+    if (tab == LYRICS) {
+      tab = before_queue == LYRICS ? SONGS
+            : before_queue == SAVED ? before_saved
+                                    : before_queue;
+      if (tab == LYRICS)
+        tab = SONGS;
+    } else if (tab == QUEUE)
+      tab = LYRICS;
     else if (tab == SAVED)
       toggle_queue();
     else {
@@ -770,8 +956,10 @@ static int interactive(void) {
     return 1;
   bool dirty = true;
   mpris_init(advance);
-  if (songs.count)
+  if (songs.count) {
+    load_watch(&songs.tracks[0]);
     open_song(&songs.tracks[0]);
+  }
   else if (start_local)
     toggle_local();
   else if (*query)
@@ -797,7 +985,28 @@ static int interactive(void) {
         advance();
       dirty = true;
     }
-    if (mpris_poll(queue.count > 0))
+    if (watch_poll(&loaded)) {
+      if (strcmp(loaded.id, watch_seed))
+        watch_free(&loaded);
+      else {
+        watch_failed = *loaded.error != 0;
+        queue_append(&queue, &loaded.queue, false, watch_seed, NULL, 0);
+        if (waiting && !playback_active())
+          advance();
+        else if (watch_failed)
+          snprintf(notice, sizeof notice, "Up next queue: %.200s",
+                   loaded.error);
+      }
+      dirty = true;
+    }
+    if (lyrics_poll(&lyrics)) {
+      if (strcmp(lyrics.id, lyrics_id))
+        watch_free(&lyrics);
+      else
+        lyrics_failed = *lyrics.error != 0;
+      dirty = true;
+    }
+    if (mpris_poll(queue.count > 0 || watch_pending()))
       dirty = true;
     if (dirty || resize) {
       resize = 0;
@@ -827,6 +1036,9 @@ static int interactive(void) {
   download_cancel();
   playback_stop();
   mpris_close();
+  watch_cancel();
+  watch_free(&loaded);
+  watch_free(&lyrics);
   return 0;
 }
 static int list(void) {
