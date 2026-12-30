@@ -4,7 +4,8 @@
 #include "engine.h"
 #include <stdbool.h>
 
-bool playback_start(const Track *track);
+void playback_restore(const Track *track, int ms, int total);
+bool playback_start(const Track *track, int ms);
 bool audio_run(int file, int fd, int volume, bool validate_only);
 typedef struct {
   int ms, total, volume;

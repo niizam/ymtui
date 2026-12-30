@@ -98,6 +98,7 @@ static uint64_t number(Reader *r, size_t n) {
   r->at += n;
   return v;
 }
+uint32_t read32(Reader *r) { return (uint32_t)number(r, 4); }
 uint64_t read64(Reader *r) { return number(r, 8); }
 static const char *string(Reader *r, size_t width) {
   size_t n = number(r, width);

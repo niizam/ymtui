@@ -32,7 +32,8 @@ static bool write_track(FILE *f, const Track *t, char kind) {
                         "album", "duration", "thumbnail"};
   const char *fields[] = {t->id,    t->title,    t->artists,
                           t->album, t->duration, t->thumbnail};
-  fprintf(f, "{\"kind\":\"%c\"", kind);
+  if (kind)
+    fprintf(f, "{\"kind\":\"%c\"", kind);
   for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
     char *value = json_quote(fields[i]);
     if (!value)
@@ -42,12 +43,15 @@ static bool write_track(FILE *f, const Track *t, char kind) {
   }
   return fputs("}\n", f) >= 0;
 }
-// Replace just the list that changed, including when its last entry is removed.
-bool state_store(const Queue *q, const Results *saved) {
+// Stage each file beside its destination so an interrupted write leaves the old copy intact.
+static bool store(const Queue *q, const Results *saved,
+                  const Session *session) {
   char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
   if (!base(dir) ||
-      snprintf(path, sizeof path, "%s/%s", dir, q ? "queue" : "saved") >=
-          PATH_MAX ||
+      snprintf(path, sizeof path, "%s/%s", dir,
+               session ? "state"
+               : q     ? "queue"
+                       : "saved") >= PATH_MAX ||
       snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= PATH_MAX)
     return false;
   int fd = mkstemp(tmp);
@@ -56,10 +60,19 @@ bool state_store(const Queue *q, const Results *saved) {
   FILE *f = fdopen(fd, "w");
   bool ok = f != NULL;
   if (f) {
-    size_t count = q ? q->count : saved->count;
-    for (size_t i = 0; ok && i < count; i++)
-      ok = write_track(f, q ? &q->tracks[i] : &saved->tracks[i],
-                       q ? q->kind[i] : '+');
+    if (session) {
+      fprintf(f,
+              "{\"version\":1,\"volume\":%d,\"shuffle\":%d,\"repeat\":%d,"
+              "\"position_ms\":%d,\"duration_ms\":%d",
+              session->volume, session->shuffle, session->repeat, session->ms,
+              session->total);
+      ok = write_track(f, &session->track, 0);
+    } else {
+      size_t count = q ? q->count : saved->count;
+      for (size_t i = 0; ok && i < count; i++)
+        ok = write_track(f, q ? &q->tracks[i] : &saved->tracks[i],
+                         q ? q->kind[i] : '+');
+    }
     if (ferror(f))
       ok = false;
     if (fclose(f))
@@ -71,6 +84,59 @@ bool state_store(const Queue *q, const Results *saved) {
   unlink(tmp);
   return false;
 }
+bool state_store(const Queue *q, const Results *saved) {
+  return store(q, saved, NULL);
+}
+bool session_store(const Session *session) {
+  return store(NULL, NULL, session);
+}
+static void read_track(Json *j, Track *t) {
+  const char *id = str(j, "id");
+  strcpy(t->id, id);
+  snprintf(t->title, sizeof t->title, "%s", str(j, "title"));
+  snprintf(t->artists, sizeof t->artists, "%s", str(j, "artists"));
+  snprintf(t->album, sizeof t->album, "%s", str(j, "album"));
+  snprintf(t->duration, sizeof t->duration, "%s", str(j, "duration"));
+  snprintf(t->thumbnail, sizeof t->thumbnail, "%s", str(j, "thumbnail"));
+}
+
+bool session_load(Session *session) {
+  char dir[PATH_MAX], path[PATH_MAX], line[32768];
+  if (!base(dir) || snprintf(path, sizeof path, "%s/state", dir) >= PATH_MAX)
+    return false;
+  FILE *f = fopen(path, "r");
+  if (!f)
+    return errno == ENOENT;
+  bool ok = fgets(line, sizeof line, f) && fgetc(f) == EOF && !ferror(f);
+  fclose(f);
+  if (!ok)
+    return false;
+  JsonDoc doc = json_parse(line);
+  Json *j = doc.root;
+  const char *id = str(j, "id");
+  long long vol = json_integer(j, "volume"),
+            shuffle = json_integer(j, "shuffle"),
+            repeat = json_integer(j, "repeat"),
+            ms = json_integer(j, "position_ms"),
+            total = json_integer(j, "duration_ms");
+  ok = json_integer(j, "version") == 1 && get(j, "volume") &&
+       get(j, "shuffle") && get(j, "repeat") && get(j, "position_ms") &&
+       get(j, "duration_ms") && vol >= 0 && vol <= 100 && shuffle >= 0 &&
+       shuffle <= 1 && repeat >= 0 && repeat <= REPEAT_ALL && ms >= 0 &&
+       ms <= total && total <= INT_MAX - 10000 &&
+       (valid(id) ? total > 0 : !*id && !total);
+  if (ok) {
+    *session = (Session){.volume = (int)vol,
+                         .shuffle = shuffle,
+                         .repeat = (enum Repeat)repeat,
+                         .ms = (int)ms,
+                         .total = (int)total};
+    read_track(j, &session->track);
+  }
+  json_free(&doc);
+  return ok;
+}
+
 static bool read_list(const char *dir, const char *name, Track *tracks,
                       char *kinds, size_t *count, size_t limit) {
   char path[PATH_MAX], line[32768];
@@ -93,12 +159,7 @@ static bool read_list(const char *dir, const char *name, Track *tracks,
       ok = false;
     else {
       Track *t = &tracks[*count];
-      strcpy(t->id, id);
-      snprintf(t->title, sizeof t->title, "%s", str(j, "title"));
-      snprintf(t->artists, sizeof t->artists, "%s", str(j, "artists"));
-      snprintf(t->album, sizeof t->album, "%s", str(j, "album"));
-      snprintf(t->duration, sizeof t->duration, "%s", str(j, "duration"));
-      snprintf(t->thumbnail, sizeof t->thumbnail, "%s", str(j, "thumbnail"));
+      read_track(j, t);
       if (kinds)
         kinds[*count] = *kind;
       (*count)++;

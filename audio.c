@@ -222,8 +222,13 @@ static bool play(Stream *s, int fd, int volume) {
     opus_decoder_destroy(decoder);
     return false;
   }
-  int64_t target = s->skip, written = target;
-  size_t i = 0;
+  // The worker inherits the starting offset at fork. Seek before starting
+  // the device so resume never plays the beginning of the track.
+  int64_t target = s->skip + (int64_t)player.ms * 48;
+  if (target >= s->frames)
+    target = s->skip;
+  int64_t written = target;
+  size_t i = preroll(s, target);
   bool paused = false, ok = true;
   int last = -1;
   struct pollfd control = {fd, POLLIN, 0};

@@ -11,9 +11,13 @@
 #define PROPS "org.freedesktop.DBus.Properties"
 #define ERROR "org.freedesktop.DBus.Error."
 static Track current;
+static Order *order;
+static void (*set_paused)(bool);
+static void (*stop_track)(void);
+static const char *loops[] = {"None", "Track", "Playlist"};
 static Player last;
 static bool changed, ready;
-static bool has_next, has_previous;
+static bool playable, has_next, has_previous;
 static void (*previous_track)(void);
 static void (*next_track)(void);
 static void track_path(char path[80]) {
@@ -60,11 +64,19 @@ static const Property root_props[] = {{"Identity", "s"},
                                       {"SupportedUriSchemes", "as"},
                                       {"SupportedMimeTypes", "as"},
                                       {NULL, NULL}};
-static const Property player_props[] = {
-    {"PlaybackStatus", "s"}, {"Metadata", "a{sv}"}, {"CanGoNext", "b"},
-    {"CanGoPrevious", "b"},  {"CanPlay", "b"},      {"CanPause", "b"},
-    {"CanSeek", "b"},        {"CanControl", "b"},   {"Position", "x"},
-    {"Volume", "d"},         {NULL, NULL}};
+static const Property player_props[] = {{"PlaybackStatus", "s"},
+                                        {"Metadata", "a{sv}"},
+                                        {"CanGoNext", "b"},
+                                        {"CanGoPrevious", "b"},
+                                        {"CanPlay", "b"},
+                                        {"CanPause", "b"},
+                                        {"CanSeek", "b"},
+                                        {"CanControl", "b"},
+                                        {"Position", "x"},
+                                        {"Shuffle", "b"},
+                                        {"LoopStatus", "s"},
+                                        {"Volume", "d"},
+                                        {NULL, NULL}};
 static const Property *properties(const char *iface) {
   if (!strcmp(iface, PLAYER))
     return player_props;
@@ -81,10 +93,16 @@ static void value(Message *m, const char *name) {
                                 : "Playing");
   else if (!strcmp(name, "Metadata"))
     metadata(m);
+  else if (!strcmp(name, "CanPlay"))
+    put32(m, playable);
   else if (!strcmp(name, "CanGoNext"))
     put32(m, has_next);
   else if (!strcmp(name, "CanGoPrevious"))
     put32(m, has_previous);
+  else if (!strcmp(name, "Shuffle"))
+    put32(m, order->shuffle);
+  else if (!strcmp(name, "LoopStatus"))
+    put_text(m, loops[order->repeat]);
   else if (!strcmp(name, "Position"))
     put64(m, (uint64_t)player.ms * 1000);
   else if (!strcmp(name, "Volume")) {
@@ -99,8 +117,7 @@ static void value(Message *m, const char *name) {
   else
     put32(m, !strcmp(name, "CanControl") ||
                  (*current.id &&
-                  (!strcmp(name, "CanPlay") || !strcmp(name, "CanPause") ||
-                   !strcmp(name, "CanSeek"))));
+                  (!strcmp(name, "CanPause") || !strcmp(name, "CanSeek"))));
 }
 static void dictionary(Message *m, const Property *p, bool changes) {
   size_t a = begin_array(m, 8);
@@ -116,6 +133,10 @@ static void dictionary(Message *m, const Property *p, bool changes) {
     value(m, p->name);
   }
   end_array(m, a);
+}
+static bool writable(const char *name) {
+  return !strcmp(name, "Volume") || !strcmp(name, "Shuffle") ||
+         !strcmp(name, "LoopStatus");
 }
 static void introspect(Call *c) {
   char xml[8192];
@@ -149,7 +170,7 @@ static void introspect(Call *c) {
       size_t len = strlen(xml);
       snprintf(xml + len, sizeof xml - len,
                "<property name='%s' type='%s' access='%s'/>", p->name, p->type,
-               !strcmp(p->name, "Volume") ? "readwrite" : "read");
+               writable(p->name) ? "readwrite" : "read");
     }
     strcat(xml, "</interface>");
   }
@@ -187,21 +208,40 @@ static void property_call(Call *c) {
     return;
   }
   if (!strcmp(c->member, "Set") && !strcmp(c->sig, "ssv")) {
-    if (strcmp(name, "Volume")) {
+    if (!writable(name)) {
       bus_error(c, ERROR "PropertyReadOnly");
       return;
     }
-    if (!strcmp(read_sig(r), "d")) {
+    if (strcmp(read_sig(r), p->type)) {
+      bus_error(c, ERROR "InvalidArgs");
+      return;
+    }
+    if (!strcmp(name, "Shuffle")) {
+      uint32_t v = read32(r);
+      if (!valid(r) || v > 1)
+        goto invalid;
+      order->shuffle = v;
+    } else if (!strcmp(name, "LoopStatus")) {
+      const char *v = read_text(r);
+      size_t i = 0;
+      while (i < 3 && strcmp(v, loops[i]))
+        i++;
+      if (!valid(r) || i == 3)
+        goto invalid;
+      order->repeat = (enum Repeat)i;
+    } else {
       uint64_t bits = read64(r);
       double v;
       memcpy(&v, &bits, sizeof v);
-      if (valid(r) && v >= 0) {
-        playback_volume(v >= 1 ? 100 : (int)(v * 100 + 0.5));
-        bus_reply(c, "", NULL);
-        return;
-      }
+      if (!valid(r) || !(v >= 0))
+        goto invalid;
+      playback_volume(v >= 1 ? 100 : (int)(v * 100 + 0.5));
     }
+    changed = true;
+    bus_reply(c, "", NULL);
+    return;
   }
+invalid:
   bus_error(c, ERROR "InvalidArgs");
 }
 static void dispatch(Call *c) {
@@ -261,20 +301,23 @@ static void dispatch(Call *c) {
       next_track();
     changed = true;
   } else if (!strcmp(name, "Stop")) {
-    playback_stop();
-    mpris_stop();
+    stop_track();
     changed = true;
   } else if (!strcmp(name, "PlayPause"))
-    playback_pause(!player.paused);
+    set_paused(*current.id && !player.paused);
   else if (!strcmp(name, "Play") || !strcmp(name, "Pause"))
-    playback_pause(!strcmp(name, "Pause"));
+    set_paused(!strcmp(name, "Pause"));
   else {
     bus_error(c, ERROR "UnknownMethod");
     return;
   }
   bus_reply(c, "", NULL);
 }
-void mpris_init(void (*next)(void), void (*previous)(void)) {
+void mpris_init(Order *modes, void (*next)(void), void (*previous)(void),
+                void (*pause)(bool), void (*stop)(void)) {
+  order = modes;
+  set_paused = pause;
+  stop_track = stop;
   next_track = next;
   previous_track = previous;
   bus_open();
@@ -293,13 +336,22 @@ void mpris_stop(void) {
     changed = true;
   }
 }
-bool mpris_poll(bool can_next, bool can_previous) {
-  if (has_next != can_next || has_previous != can_previous) {
+bool mpris_poll(bool can_play, bool can_next, bool can_previous) {
+  if (playable != can_play || has_next != can_next ||
+      has_previous != can_previous) {
+    playable = can_play;
     has_previous = can_previous;
     has_next = can_next;
     changed = true;
   }
+  static bool shuffle;
+  static enum Repeat repeat;
   bool connected = bus_poll(dispatch);
+  if (shuffle != order->shuffle || repeat != order->repeat) {
+    shuffle = order->shuffle;
+    repeat = order->repeat;
+    changed = true;
+  }
   if (connected && !ready)
     changed = true;
   ready = connected;

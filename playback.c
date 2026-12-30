@@ -549,8 +549,16 @@ static void cancel(Job *job) {
     *job = (Job){0};
   }
 }
-bool playback_start(const Track *t) {
+void playback_restore(const Track *t, int ms, int total) {
+  selected = *t;
+  player.ms = ms;
+  player.total = total;
+  player.paused = true;
+  playing = true;
+}
+bool playback_start(const Track *t, int ms) {
   playback_stop();
+  player.ms = ms;
   char path[PATH_MAX];
   FILE *stage = NULL;
   if (cache_path(path, t->id) && access(path, R_OK) &&
@@ -679,7 +687,7 @@ void playback_seek(int ms) {
     ms = 0;
   if (ms > player.total)
     ms = player.total;
-  if (playing && control('S', ms))
+  if (playing && (!audio.pid || control('S', ms)))
     player.ms = ms;
 }
 void playback_volume(int volume) {

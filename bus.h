@@ -35,6 +35,7 @@ void put_sig(Message *, const char *);
 size_t begin_array(Message *, size_t alignment);
 void end_array(Message *, size_t start);
 void put_key(Message *, const char *, const char *);
+uint32_t read32(Reader *);
 uint64_t read64(Reader *);
 const char *read_text(Reader *);
 const char *read_sig(Reader *);

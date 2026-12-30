@@ -55,6 +55,35 @@ available thumbnail URL in `mpris:artUrl`. Files without artwork use
 the video ID for a default YouTube thumbnail URL. Your desktop decides whether
 to fetch and display the artwork. Set `NO_COLOR=1` for monochrome display.
 
+### Control ymtui over D-Bus
+
+Run these commands in another terminal on the same user session while
+ymtui is open. The standard MPRIS Player interface supports `Play`,
+`Pause`, `PlayPause`, `Stop`, `Next`, `Previous`, `Seek` and `SetPosition`.
+Positions and seek offsets use microseconds. `Volume` is a double from
+0 to 1, `Shuffle` is a boolean and `LoopStatus` accepts `None`, `Track`
+or `Playlist` for off, repeat one or repeat all.
+
+```sh
+dest=org.mpris.MediaPlayer2.ymtui
+path=/org/mpris/MediaPlayer2
+player=org.mpris.MediaPlayer2.Player
+
+busctl --user introspect "$dest" "$path"
+busctl --user get-property "$dest" "$path" "$player" Position
+busctl --user call "$dest" "$path" "$player" PlayPause
+busctl --user call "$dest" "$path" "$player" Seek x 10000000
+busctl --user set-property "$dest" "$path" "$player" Volume d 0.60
+busctl --user set-property "$dest" "$path" "$player" Shuffle b true
+busctl --user set-property "$dest" "$path" "$player" LoopStatus s Playlist
+
+dbus-send --session --print-reply --dest="$dest" "$path" "$player.Play"
+dbus-send --session --print-reply --dest="$dest" "$path" "$player.Next"
+dbus-send --session --print-reply --dest="$dest" "$path" \
+  org.freedesktop.DBus.Properties.Set string:"$player" \
+  string:LoopStatus variant:string:Track
+```
+
 ## Downloads
 
 Downloads are saved by default to `$HOME/Music`, which is also the default
@@ -109,7 +138,19 @@ including shuffled tracks. Desktop Next and Previous do the same.
 
 Changes to Queue and Saved are written immediately to
 `$HOME/.cache/ytm/queue` and `$HOME/.cache/ytm/saved`. Both lists reload
-without starting playback. History and playback modes are session-only.
+without starting playback. Playback history is session-only.
+
+### Session restore
+
+ymtui saves the last played song, position, volume, shuffle and repeat
+mode in `$HOME/.cache/ytm/state`. Position is checkpointed every five
+seconds during playback and on pause, stop and exit. A finished track
+resets to the beginning.
+
+On restart the last track is paused. Press Space or send MPRIS `Play`
+to resume. The audio device stays idle until then. A search query or
+`--local` still opens the requested view. Explicit `--video VIDEO_ID`
+starts that video instead. Batch `--list` leaves session state alone.
 
 Starting a song from Songs, Saved or Local, or with `--video`, keeps your
 explicit picks and replaces the automatic part with the Up next queue that
@@ -149,7 +190,8 @@ its selection.
 
 ## Keys
 
-With no initial query, ymtui starts in the search field.
+With no initial query, ymtui opens Queue for a restored song or the search
+field if there is no previous song.
 
 | Key | Action |
 | --- | --- |

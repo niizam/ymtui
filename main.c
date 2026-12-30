@@ -47,6 +47,7 @@ static struct RomanCache {
   char *original, *text;
 } *roman_cache;
 static Order order;
+static Session session;
 static bool editing, plain, start_local;
 static bool dialog;
 static Track choice;
@@ -549,7 +550,35 @@ static void search(void) {
   editing = false;
   start_search(query, &songs);
 }
-static void open_song(const Track *t) {
+static void checkpoint(bool force) {
+  // Keep writes bounded during playback and flush the final position on exit.
+  static bool paused;
+  const Track *now = playback_current();
+  bool changed = session.volume != player.volume ||
+                 session.repeat != order.repeat ||
+                 session.shuffle != order.shuffle;
+  if (now) {
+    bool track_changed = strcmp(session.track.id, now->id) != 0;
+    int delta = player.ms - session.ms;
+    if (track_changed || delta < 0 || delta >= 5000 ||
+        paused != player.paused || (player.paused && delta) ||
+        (force && delta) || changed) {
+      session.track = *now;
+      session.ms = player.ms;
+      session.total = player.total;
+      paused = player.paused;
+      changed = true;
+    }
+  }
+  if (!changed && !force)
+    return;
+  session.volume = player.volume;
+  session.repeat = order.repeat;
+  session.shuffle = order.shuffle;
+  if (!session_store(&session))
+    strcpy(notice, "Cannot write ~/.cache/ytm/state");
+}
+static void open_song(const Track *t, int ms) {
   waiting = false;
   order_play(&order, t);
   if (strcmp(lyrics_id, t->id)) {
@@ -561,7 +590,7 @@ static void open_song(const Track *t) {
     pos[LYRICS] = 0;
   }
   mpris_stop();
-  if (playback_start(t)) {
+  if (playback_start(t, ms)) {
     strcpy(notice, "Looking for audio...");
   } else
     strcpy(notice, "Cannot start audio worker");
@@ -624,7 +653,7 @@ static void play_entry(size_t i) {
   if (i >= queue.count)
     return;
   pos[QUEUE] = i;
-  open_song(&queue.tracks[i]);
+  open_song(&queue.tracks[i], 0);
 }
 static void load_watch(const Track *t) {
   bool pick = false;
@@ -653,7 +682,7 @@ static void play_selection(void) {
     return;
   Track t = view().tracks[pos[views.current]];
   load_watch(&t);
-  open_song(&t);
+  open_song(&t, 0);
 }
 static void previous(void) {
   size_t i = order_previous(&queue, &order, true);
@@ -682,6 +711,26 @@ static void advance(void) {
     play_entry(i);
   else
     strcpy(notice, queue.count ? "End of queue" : "Queue empty");
+}
+static void set_paused(bool pause) {
+  if (playback_active()) {
+    playback_pause(pause);
+  } else if (!pause) {
+    if (playback_current()) {
+      Track t = *playback_current();
+      open_song(&t, player.ms);
+    } else if (*session.track.id) {
+      open_song(&session.track, session.ms);
+    } else if (queue.count)
+      advance();
+  }
+}
+static void stop_track(void) {
+  strcpy(notice, "Stopped");
+  checkpoint(true);
+  playback_stop();
+  mpris_stop();
+  waiting = false;
 }
 static void toggle_queue(void) { views_queue(&views); }
 enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN, LEFT, RIGHT, DELETE_KEY };
@@ -953,7 +1002,7 @@ static void input(int c) {
     }
     break;
   case ' ':
-    playback_pause(!player.paused);
+    set_paused(playback_current() && !player.paused);
     break;
   case LEFT:
   case '<':
@@ -974,10 +1023,7 @@ static void input(int c) {
     toggle_local();
     break;
   case 'x':
-    playback_stop();
-    mpris_stop();
-    waiting = false;
-    strcpy(notice, "Stopped");
+    stop_track();
     break;
   case 'q':
     stop = 1;
@@ -1060,14 +1106,30 @@ static int interactive(void) {
   srand((unsigned)time(NULL) ^ (unsigned)getpid());
   if (!state_load(&queue, &saved))
     strcpy(notice, "Could not restore all queue or saved entries");
-  mpris_init(advance, previous);
+  session.volume = player.volume;
+  if (!session_load(&session))
+    strcpy(notice, "Cannot restore ~/.cache/ytm/state");
+  player.volume = session.volume;
+  order.shuffle = session.shuffle;
+  order.repeat = session.repeat;
+  mpris_init(&order, advance, previous, set_paused, stop_track);
+  if (!songs.count && *session.track.id) {
+    size_t i = queue_find(&queue, session.track.id);
+    if (i < queue.count)
+      pos[QUEUE] = i;
+    order_play(&order, &session.track);
+    playback_restore(&session.track, session.ms, session.total);
+    mpris_set_track(&session.track);
+  }
   if (songs.count) {
     load_watch(&songs.tracks[0]);
-    open_song(&songs.tracks[0]);
+    open_song(&songs.tracks[0], 0);
   } else if (start_local)
     toggle_local();
   else if (*query)
     search();
+  else if (playback_current())
+    toggle_queue();
   else
     editing = true;
   while (!stop) {
@@ -1093,6 +1155,8 @@ static int interactive(void) {
       } else if (!playback_active())
         mpris_stop();
       if (finished) {
+        session.ms = 0;
+        checkpoint(true);
         size_t i = queue_find(&queue, order.current);
         if (order.repeat == REPEAT_ONE && i < queue.count)
           play_entry(i);
@@ -1149,11 +1213,13 @@ static int interactive(void) {
       free(roman_text);
       dirty = true;
     }
-    if (mpris_poll(order_next(&queue, &order, order.repeat == REPEAT_ALL,
+    if (mpris_poll(*session.track.id || queue.count || playback_current(),
+                   order_next(&queue, &order, order.repeat == REPEAT_ALL,
                               false) < queue.count ||
                        watch_pending(),
                    order_previous(&queue, &order, false) < queue.count))
       dirty = true;
+    checkpoint(false);
     if (dirty || resize) {
       resize = 0;
       draw();
@@ -1178,6 +1244,7 @@ static int interactive(void) {
       dirty = true;
     }
   }
+  checkpoint(true);
   restore();
   download_cancel();
   playback_stop();

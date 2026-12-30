@@ -216,9 +216,37 @@ static void queue_tests(void) {
   assert(!cache_path(path, "../invalid!"));
   assert(cache_path(path, seed.id) &&
          strstr(path, "/.cache/ytm/cache/seed0000000.webm"));
-  const char *files[] = {"/.cache/ytm/queue", "/.cache/ytm/saved",
-                         "/.cache/ytm/cache", "/.cache/ytm",
-                         "/.cache",           ""};
+  Session session = {.volume = 37,
+                     .shuffle = true,
+                     .repeat = REPEAT_ALL,
+                     .track = seed,
+                     .ms = 12345,
+                     .total = 23456};
+  Session restored = {0};
+  assert(session_store(&session) && session_load(&restored));
+  assert(restored.volume == 37 && restored.shuffle &&
+         restored.repeat == REPEAT_ALL);
+  assert(restored.ms == 12345 && restored.total == 23456 &&
+         !strcmp(restored.track.id, seed.id) &&
+         !strcmp(restored.track.title, seed.title));
+  session = (Session){.volume = 0, .repeat = REPEAT_ONE};
+  assert(session_store(&session) && session_load(&restored));
+  assert(!*restored.track.id && restored.volume == 0 && !restored.shuffle &&
+         restored.repeat == REPEAT_ONE);
+  session.volume = 101;
+  assert(session_store(&session) && !session_load(&restored));
+  assert(restored.volume == 0);
+  snprintf(path, sizeof path, "%s/.cache/ytm/state", dir);
+  FILE *bad = fopen(path, "w");
+  assert(bad && fputs("{", bad) >= 0 && !fclose(bad));
+  assert(!session_load(&restored));
+  const char *files[] = {"/.cache/ytm/state",
+                         "/.cache/ytm/queue",
+                         "/.cache/ytm/saved",
+                         "/.cache/ytm/cache",
+                         "/.cache/ytm",
+                         "/.cache",
+                         ""};
   for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
     snprintf(path, sizeof path, "%s%s", dir, files[i]);
     assert(!remove(path));
