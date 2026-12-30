@@ -126,6 +126,12 @@ starts. The source line, such as `Source: LyricFind`, follows the text.
 The tab says when lyrics are loading, unavailable or could not be loaded.
 Use `j`, `k`, Page Up, Page Down, `g` and `G` to scroll.
 
+In the Lyrics tab, `r` switches between the original lyrics and romanized
+lyrics for Chinese, Japanese and Korean. The romanization is fetched from
+Google Translate, which receives the lyrics, and is kept for each track
+until you quit. Blank lines and lines without CJK characters stay unchanged.
+Romanized mode stays on when the track changes and romanizes the new lyrics.
+
 Press `l` to open Local and `l` again to return to Songs. Each view keeps
 its selection.
 
@@ -143,6 +149,7 @@ With no initial query, ymtui starts in the search field.
 | Q | Toggle the Queue tab |
 | L | Toggle the Lyrics tab |
 | r or Delete | Remove the highlighted queue entry |
+| r (Lyrics) | Switch between original and romanized lyrics |
 | C | Clear upcoming tracks while viewing Queue |
 | l | Switch between local downloads and search results |
 | Space | Pause or resume |

@@ -4,6 +4,7 @@
 #include "playback.h"
 #include "views.h"
 #include "watch.h"
+#include "roman.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <limits.h>
@@ -36,6 +37,13 @@ static bool watch_failed, waiting, recommended_phase;
 static Watch loaded, lyrics;
 static char lyrics_id[12];
 static bool lyrics_failed;
+static bool romanized;
+static char roman_error[160];
+static struct RomanCache {
+  struct RomanCache *next;
+  char id[12];
+  char *original, *text;
+} *roman_cache;
 // Songs played since the user last started a track, to avoid repeats.
 static char played[LIMIT + 2 * WATCH_QUEUE_LIMIT][12];
 static size_t played_count;
@@ -145,6 +153,44 @@ static size_t index_saved(const Track *t) {
       return i;
   return saved.count;
 }
+static struct RomanCache *roman_cached(void) {
+  if (!lyrics.lyrics)
+    return NULL;
+  for (struct RomanCache *c = roman_cache; c; c = c->next)
+    if (!strcmp(c->id, lyrics_id) && !strcmp(c->original, lyrics.lyrics))
+      return c;
+  return NULL;
+}
+static void roman_fetch(void) {
+  *roman_error = 0;
+  if (!roman_start(lyrics.lyrics))
+    strcpy(roman_error, "Romanization failed: cannot start request");
+}
+static void toggle_roman(void) {
+  if (romanized) {
+    // On failure, return to the original lyrics. Pressing r again retries.
+    romanized = false;
+    *roman_error = 0;
+    return;
+  }
+  if (lyrics_pending()) {
+    strcpy(notice, "Lyrics are still loading");
+    return;
+  }
+  if (!lyrics.lyrics || !*lyrics.lyrics) {
+    strcpy(notice, "No lyrics to romanize");
+    return;
+  }
+  if (!roman_has_cjk(lyrics.lyrics, strlen(lyrics.lyrics))) {
+    romanized = false;
+    *roman_error = 0;
+    strcpy(notice, "No CJK lyrics to romanize");
+    return;
+  }
+  romanized = true;
+  if (!roman_cached() && !roman_pending())
+    roman_fetch();
+}
 // Lyrics are plain text; lay them out as display rows wrapped to the width.
 static size_t lyric_rows;
 static void draw_lyrics(void) {
@@ -154,6 +200,15 @@ static void draw_lyrics(void) {
                        : lyrics_failed  ? "Cannot load lyrics"
                        : !text || !*text ? "No lyrics available"
                                          : NULL;
+  if (!status && romanized) {
+    struct RomanCache *c = roman_cached();
+    if (c)
+      text = c->text;
+    else if (roman_pending())
+      status = "Romanizing...";
+    else if (*roman_error)
+      status = roman_error;
+  }
   int width = cols - 4;
   size_t row = 0, top = pos[LYRICS];
   lyric_rows = 0;
@@ -271,7 +326,9 @@ static void draw(void) {
   style(RESET);
   const char *s = editing        ? draft
                   : views.current == QUEUE ? "Up next   + queued   * Up next   ~ recommended"
-                  : views.current == LYRICS ? "Lyrics of the current track"
+                  : views.current == LYRICS ? (romanized && roman_cached()
+                                       ? "Romanized lyrics   r original"
+                                       : "Lyrics of the current track")
                   : views.current == LOCAL ? "Local downloads"
                   : views.current == SAVED ? "Saved songs"
                                  : query;
@@ -410,7 +467,7 @@ static void draw(void) {
   field(
       editing ? "Enter search   Esc cancel   ^U clear"
       : views.current == LYRICS
-          ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  L or Tab back"
+          ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  r romanize  L or Tab back"
       : views.current == QUEUE
           ? "Enter play  p first  r remove  Q back  n next  C clear  d download"
           : "p play next  a add  Q queue  n skip  d download  l local  s save  "
@@ -491,6 +548,8 @@ static void open_song(const Track *t) {
     strcpy(played[played_count++], t->id);
   if (strcmp(lyrics_id, t->id)) {
     strcpy(lyrics_id, t->id);
+    roman_cancel();
+    *roman_error = 0;
     watch_free(&lyrics);
     lyrics_failed = !lyrics_start(t->id);
     pos[LYRICS] = 0;
@@ -740,6 +799,10 @@ static void input(int c) {
   }
   List v = view();
   size_t *i = &pos[views.current];
+  if (views.current == LYRICS && c == 'r') {
+    toggle_roman();
+    return;
+  }
   if (views.current == LYRICS) {
     size_t last = lyric_rows > (size_t)page ? lyric_rows - (size_t)page : 0;
     switch (c) {
@@ -985,8 +1048,34 @@ static int interactive(void) {
     if (lyrics_poll(&lyrics)) {
       if (strcmp(lyrics.id, lyrics_id))
         watch_free(&lyrics);
-      else
+      else {
         lyrics_failed = *lyrics.error != 0;
+        if (romanized && lyrics.lyrics &&
+            roman_has_cjk(lyrics.lyrics, strlen(lyrics.lyrics)) &&
+            !roman_cached())
+          roman_fetch();
+      }
+      dirty = true;
+    }
+    char *roman_text = NULL;
+    if (roman_poll(&roman_text, roman_error)) {
+      if (roman_text && lyrics.lyrics) {
+        struct RomanCache *c = calloc(1, sizeof *c);
+        char *source = strdup(lyrics.lyrics);
+        if (c && source) {
+          strcpy(c->id, lyrics_id);
+          c->original = source;
+          c->text = roman_text;
+          c->next = roman_cache;
+          roman_cache = c;
+          roman_text = NULL;
+        } else {
+          free(c);
+          free(source);
+          strcpy(roman_error, "Romanization failed: out of memory");
+        }
+      }
+      free(roman_text);
       dirty = true;
     }
     if (mpris_poll(queue.count > 0 || watch_pending()))
@@ -1020,8 +1109,16 @@ static int interactive(void) {
   playback_stop();
   mpris_close();
   watch_cancel();
+  roman_cancel();
   watch_free(&loaded);
   watch_free(&lyrics);
+  while (roman_cache) {
+    struct RomanCache *c = roman_cache;
+    roman_cache = c->next;
+    free(c->original);
+    free(c->text);
+    free(c);
+  }
   return 0;
 }
 static int list(void) {

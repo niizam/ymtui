@@ -1,0 +1,27 @@
+{
+ "sentences": [
+  {
+   "src_translit": "Ohayō | "
+  },
+  {
+   "src_translit": "Nǐ hǎo, shìjiè. |"
+  },
+  {
+   "src_translit": " annyeonghaseyo"
+  }
+ ],
+ "src": "ja",
+ "confidence": 1.0,
+ "spell": {},
+ "ld_result": {
+  "srclangs": [
+   "ja"
+  ],
+  "srclangs_confidences": [
+   1.0
+  ],
+  "extended_srclangs": [
+   "ja"
+  ]
+ }
+}

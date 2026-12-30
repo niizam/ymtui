@@ -1,6 +1,7 @@
 #include "engine.h"
 #include "views.h"
 #include "watch.h"
+#include "roman.h"
 #include "json.h"
 #include <assert.h>
 #include <stdio.h>
@@ -26,6 +27,7 @@
 static void watch_tests(void);
 static void queue_tests(void);
 static void view_tests(void);
+static void roman_tests(void);
 int main(void) {
   JsonDoc doc =
       json_parse("{\"title\":\"\\u00c9tude \\ud83c\\udfb5\","
@@ -63,6 +65,7 @@ int main(void) {
   watch_tests();
   queue_tests();
   view_tests();
+  roman_tests();
   puts("engine tests passed");
 }
 
@@ -291,4 +294,109 @@ static void view_tests(void) {
     views_cycle(&v);
     assert(v.current == other);
   }
+}
+
+
+static int roman_requests;
+static bool roman_expect_sample;
+static char *roman_fixture(const char *url, char error[160]) {
+  (void)error;
+  roman_requests++;
+  const char *prefix =
+      "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&q=";
+  const char *suffix = "&dj=1&ie=UTF-8&oe=UTF-8&dt=rm";
+  assert(!strncmp(url, prefix, strlen(prefix)));
+  assert(strlen(url) <= ROMAN_URL_LIMIT);
+  assert(!strcmp(url + strlen(url) - strlen(suffix), suffix));
+  if (roman_expect_sample) {
+    assert(!strcmp(
+        url, "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&q="
+             "%E3%81%8A%E3%81%AF%E3%82%88%E3%81%86%20%7C%20"
+             "%E4%BD%A0%E5%A5%BD%EF%BC%8C%E4%B8%96%E7%95%8C%E3%80%82%20%7C%20"
+             "%EC%95%88%EB%85%95%ED%95%98%EC%84%B8%EC%9A%94"
+             "&dj=1&ie=UTF-8&oe=UTF-8&dt=rm"));
+    return strcpy(malloc(strlen(slurp("tests/roman.json")) + 1), slurp("tests/roman.json"));
+  }
+  // Echo one romanized word per segment, and support the numeric separator.
+  const char *sep = strstr(url, "9876543210") ? "9876543210" : "|";
+  const char *encoded = strcmp(sep, "|") == 0 ? "%20%7C%20" : "%209876543210%20";
+  size_t parts = 1;
+  for (const char *p = url; (p = strstr(p, encoded)); p += strlen(encoded))
+    parts++;
+  char *data = malloc(64 + parts * 16);
+  assert(data);
+  strcpy(data, "{\"sentences\":[{\"src_translit\":\"");
+  for (size_t i = 0; i < parts; i++) {
+    if (i) {
+      strcat(data, " ");
+      strcat(data, sep);
+      strcat(data, " ");
+    }
+    strcat(data, "a");
+  }
+  strcat(data, "\"}]}");
+  return data;
+}
+static void roman_tests(void) {
+  char *parsed = parse_roman(slurp("tests/roman.json"));
+  assert(parsed &&
+         !strcmp(parsed, "Ohayō | Nǐ hǎo, shìjiè. | annyeonghaseyo"));
+  free(parsed);
+  assert(!parse_roman("invalid"));
+  assert(!parse_roman("{\"sentences\":[{}]}"));
+  assert(roman_has_cjk("おはよう", strlen("おはよう")));
+  assert(roman_has_cjk("你好", strlen("你好")));
+  assert(roman_has_cjk("안녕", strlen("안녕")));
+  assert(!roman_has_cjk("Hello, Étude", strlen("Hello, Étude")));
+  assert(!roman_has_cjk("", 0));
+
+  char error[160] = {0};
+  roman_expect_sample = true;
+  roman_requests = 0;
+  char *text = romanize_with("おはよう\n\n  \nEnglish line\n你好，世界。\r\n"
+                             "안녕하세요\n",
+                             error, roman_fixture);
+  assert(text && roman_requests == 1);
+  assert(!strcmp(text, "Ohayō\n\n  \nEnglish line\nNǐ hǎo, shìjiè.\r\n"
+                       "annyeonghaseyo\n"));
+  free(text);
+
+  // A response containing a different number of lines is rejected.
+  const size_t lines[] = {0, 2};
+  char *out[3] = {0};
+  assert(!roman_map(slurp("tests/roman.json"), "|", lines, 2, out));
+  assert(!out[0] && !out[2]);
+  const size_t three[] = {0, 2, 2};
+  assert(roman_map(slurp("tests/roman.json"), "|", three, 3, out));
+  assert(!strcmp(out[0], "Ohayō") && !out[1]);
+  assert(!strcmp(out[2], "Nǐ hǎo, shìjiè. annyeonghaseyo"));
+  free(out[0]);
+  free(out[2]);
+
+  // Lyrics containing a pipe use another separator.
+  roman_expect_sample = false;
+  roman_requests = 0;
+  text = romanize_with("夜 | 朝\nこんにちは", error, roman_fixture);
+  assert(text && !strcmp(text, "a\na") && roman_requests == 1);
+  free(text);
+
+  // Long lyrics and an overlong single line are split across requests.
+  char *big = malloc(9000);
+  assert(big);
+  *big = 0;
+  for (int i = 0; i < 1500; i++)
+    strcat(big, "あ");
+  strcat(big, "\n\nKeep this\n");
+  for (int i = 0; i < 100; i++)
+    strcat(big, "夜\n");
+  roman_requests = 0;
+  text = romanize_with(big, error, roman_fixture);
+  assert(text && roman_requests >= 2);
+  assert(strstr(text, "\n\nKeep this\na\n"));
+  size_t newlines = 0;
+  for (char *p = text; *p; p++)
+    newlines += *p == '\n';
+  assert(newlines == 103);
+  free(text);
+  free(big);
 }
