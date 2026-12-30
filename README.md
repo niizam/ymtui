@@ -84,6 +84,56 @@ dbus-send --session --print-reply --dest="$dest" "$path" \
   string:LoopStatus variant:string:Track
 ```
 
+### Search and manage the queue over D-Bus
+
+Use `org.ymtui.Queue` on the same service and object as MPRIS. Queue
+positions are **zero-based**. `Search` and `ListQueue` return an array of
+structs (`a(usssssb)`). Each row contains the result or queue index,
+video ID, title, artists, album, duration text and a boolean indicating
+whether the ID matches the current queue cursor. Search indices apply
+only to those results. Use the **video ID** to add or play a search hit.
+
+| Method | Input | Effect |
+| --- | --- | --- |
+| `Search` | `s` query | Return up to 50 songs without changing the TUI search |
+| `ListQueue` | none | Return all entries in queue order |
+| `Add` | `s` video ID | Add to explicit picks, like `a` |
+| `PlayNext` | `s` video ID | Schedule the song next, like `p` |
+| `Play` | `s` video ID | Start now, adding the song if absent |
+| `PlayAt` | `u` queue index | Start the entry at that position |
+| `Move` | `uu` from, to | Move the entry to its final index |
+| `Remove` | `u` queue index | Remove one entry |
+| `Clear` | none | Clear the queue and cancel pending recommendations |
+
+```sh
+dest=org.mpris.MediaPlayer2.ymtui
+path=/org/mpris/MediaPlayer2
+queue=org.ymtui.Queue
+ymqueue() { busctl --user call "$dest" "$path" "$queue" "$@"; }
+
+ymqueue Search s "BLANCNEIGE ELFENSJON"
+ymqueue Add s iqmwMQW0alQ
+ymqueue PlayNext s iqmwMQW0alQ
+ymqueue ListQueue
+ymqueue Play s iqmwMQW0alQ
+ymqueue PlayAt u 0
+# With at least two entries
+ymqueue Move uu 1 0
+ymqueue Remove u 1
+
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.Search" string:"moonlight sonata"
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.ListQueue"
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.Add" string:iqmwMQW0alQ
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.Move" uint32:1 uint32:0
+```
+
+Listen for `org.ymtui.Queue.QueueChanged` and call `ListQueue` again after
+edits. MPRIS `Next` skips immediately. `PlayNext` leaves playback running.
+Unknown IDs initially display as their ID until metadata is available.
+Playback methods acknowledge worker startup. Use MPRIS `PlaybackStatus`
+to observe playback. A second simultaneous D-Bus search returns
+`org.ymtui.Queue.Error.Busy`. Invalid positions return `OutOfRange`.
+
 ## Downloads
 
 Downloads are saved by default to `$HOME/Music`, which is also the default
@@ -268,3 +318,6 @@ standard error and return status 1.
 - `make check` runs offline parser tests against synthetic responses and
   trimmed sample responses in `tests/`, and checks the queue, recommendation
   order, shuffle, previous and persistent storage.
+- Optional `make check-dbus` runs offline queue integration tests in a
+  private bus session. This test uses Python 3, `dbus-run-session`,
+  `busctl` and `dbus-send`.

@@ -21,10 +21,6 @@ typedef struct {
   size_t size;
 } Buffer;
 
-static bool valid_id(const char *id) {
-  return strlen(id) == 11 && strspn(id, "0123456789abcdefghijklmnopqrstuvwxyzAB"
-                                        "CDEFGHIJKLMNOPQRSTUVWXYZ_-") == 11;
-}
 static void append(char *dest, size_t cap, const char *text) {
   size_t used = strlen(dest);
   snprintf(dest + used, cap - used, "%s", text);

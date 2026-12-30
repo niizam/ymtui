@@ -1,11 +1,11 @@
 
 #include "mpris.h"
-#include "bus.h"
 #include "playback.h"
+#include "queue_bus.h"
 #include <stdio.h>
 #include <string.h>
 
-#define PATH "/org/mpris/MediaPlayer2"
+#define PATH PLAYER_PATH
 #define ROOT "org.mpris.MediaPlayer2"
 #define PLAYER ROOT ".Player"
 #define PROPS "org.freedesktop.DBus.Properties"
@@ -174,6 +174,7 @@ static void introspect(Call *c) {
     }
     strcat(xml, "</interface>");
   }
+  strcat(xml, queue_xml);
   strcat(xml, "</node>");
   Message m = {0};
   put_text(&m, xml);
@@ -250,6 +251,11 @@ static void dispatch(Call *c) {
     return;
   }
   const char *name = c->member;
+  if (!strcmp(c->interface, QUEUE_INTERFACE)) {
+    if (queue_bus_call(c))
+      changed = true;
+    return;
+  }
   if (!strcmp(c->interface, PROPS)) {
     property_call(c);
     return;
@@ -322,7 +328,10 @@ void mpris_init(Order *modes, void (*next)(void), void (*previous)(void),
   previous_track = previous;
   bus_open();
 }
-void mpris_close(void) { bus_close(); }
+void mpris_close(void) {
+  cancel_search(BUS_SEARCH);
+  bus_close();
+}
 void mpris_set_track(const Track *track) {
   if (strcmp(track->id, current.id) ||
       strcmp(track->thumbnail, current.thumbnail)) {
@@ -346,6 +355,7 @@ bool mpris_poll(bool can_play, bool can_next, bool can_previous) {
   }
   static bool shuffle;
   static enum Repeat repeat;
+  queue_bus_poll();
   bool connected = bus_poll(dispatch);
   if (shuffle != order->shuffle || repeat != order->repeat) {
     shuffle = order->shuffle;

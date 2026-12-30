@@ -18,13 +18,9 @@ static bool directory(char *path, const char *suffix) {
 static bool base(char *path) {
   return directory(path, "") && directory(path, "/ytm");
 }
-static bool valid(const char *id) {
-  return strlen(id) == 11 && strspn(id, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL"
-                                        "MNOPQRSTUVWXYZ0123456789_-") == 11;
-}
 bool cache_path(char path[PATH_MAX], const char *id) {
   char dir[PATH_MAX];
-  return valid(id) && base(dir) && directory(dir, "/ytm/cache") &&
+  return valid_id(id) && base(dir) && directory(dir, "/ytm/cache") &&
          snprintf(path, PATH_MAX, "%s/%s.webm", dir, id) < PATH_MAX;
 }
 static bool write_track(FILE *f, const Track *t, char kind) {
@@ -124,7 +120,7 @@ bool session_load(Session *session) {
        get(j, "duration_ms") && vol >= 0 && vol <= 100 && shuffle >= 0 &&
        shuffle <= 1 && repeat >= 0 && repeat <= REPEAT_ALL && ms >= 0 &&
        ms <= total && total <= INT_MAX - 10000 &&
-       (valid(id) ? total > 0 : !*id && !total);
+       (valid_id(id) ? total > 0 : !*id && !total);
   if (ok) {
     *session = (Session){.volume = (int)vol,
                          .shuffle = shuffle,
@@ -154,7 +150,7 @@ static bool read_list(const char *dir, const char *name, Track *tracks,
     for (size_t i = 0; i < *count; i++)
       if (!strcmp(tracks[i].id, id))
         duplicate = true;
-    if (!valid(id) || strlen(kind) != 1 || !strchr("+*~", *kind) || duplicate ||
+    if (!valid_id(id) || strlen(kind) != 1 || !strchr("+*~", *kind) || duplicate ||
         *count == limit)
       ok = false;
     else {

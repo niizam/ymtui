@@ -17,24 +17,26 @@ static struct {
   int fd;
   enum { AUTH, HELLO, CLAIM, READY } state;
   uint32_t serial, waiting;
-  unsigned char in[131072], out[131072];
+  unsigned char in[131072], out[1024 * 1024];
   size_t received, queued;
 } bus = {.fd = -1};
 
 static size_t align_to(size_t n, size_t a) { return (n + a - 1) & ~(a - 1); }
 static void append(Message *m, const void *data, size_t n) {
-  if (n > sizeof m->bytes - m->n) {
+  size_t capacity = m->external ? m->capacity : sizeof m->bytes;
+  if (n > capacity - m->n) {
     m->bad = true;
     return;
   }
   if (n)
-    memcpy(m->bytes + m->n, data, n);
+    memcpy((m->external ? m->external : m->bytes) + m->n, data, n);
   m->n += n;
 }
 static void pad(Message *m, size_t a) {
   static const char zero[8] = {0};
   append(m, zero, align_to(m->n, a) - m->n);
 }
+void begin_struct(Message *m) { pad(m, 8); }
 static void byte(Message *m, unsigned char b) { append(m, &b, 1); }
 static void patch32(Message *m, size_t at, uint32_t v) {
   if (m->bad || at + 4 > m->n) {
@@ -42,7 +44,8 @@ static void patch32(Message *m, size_t at, uint32_t v) {
     return;
   }
   for (int i = 0; i < 4; i++)
-    m->bytes[at + i] = (unsigned char)(v >> (8 * i));
+    (m->external ? m->external : m->bytes)[at + i] =
+        (unsigned char)(v >> (8 * i));
 }
 void put32(Message *m, uint32_t v) {
   pad(m, 4);
@@ -191,7 +194,7 @@ static void emit(int kind, const Call *c, const char *path, const char *iface,
     return;
   enqueue(h.bytes, h.n);
   if (body)
-    enqueue(body->bytes, body->n);
+    enqueue(body->external ? body->external : body->bytes, body->n);
 }
 void bus_reply(const Call *c, const char *sig, const Message *m) {
   emit(2, c, NULL, NULL, NULL, NULL, sig, m);

@@ -19,12 +19,13 @@ main.o test.o: views.h
 watch.o roman.o: json.h
 main.o test.o roman.o: roman.h
 main.o mpris.o: mpris.h
-mpris.o bus.o: bus.h
+main.o mpris.o queue_bus.o: queue_bus.h bus.h watch.h engine.h
+bus.o: bus.h
 engine.o playback.o json.o test.o: json.h
 json.o: vendor/hojson.h
 output.o audio.o: output.h vendor/miniaudio.h
 
-OBJECTS = main.o engine.o playback.o mpris.o audio.o output.o bus.o json.o watch.o roman.o order.o state.o
+OBJECTS = main.o engine.o playback.o mpris.o audio.o output.o bus.o queue_bus.o json.o watch.o roman.o order.o state.o
 
 ymtui: $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) -lopus -lm -ldl -pthread
@@ -34,6 +35,9 @@ test_engine: test.o engine.o json.o watch.o roman.o order.o state.o
 
 check: test_engine
 	./test_engine
+
+check-dbus: ymtui
+	dbus-run-session -- python3 tests/queue_bus.py
 
 install: ymtui
 	mkdir -p "$(DESTDIR)$(PREFIX)/bin"

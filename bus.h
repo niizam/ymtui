@@ -6,6 +6,8 @@
 
 typedef struct {
   unsigned char bytes[32768];
+  unsigned char *external;
+  size_t capacity;
   size_t n;
   bool bad;
 } Message;
@@ -28,6 +30,7 @@ void bus_reply(const Call *, const char *sig, const Message *);
 void bus_error(const Call *, const char *name);
 void bus_signal(const char *path, const char *iface, const char *member,
                 const char *sig, const Message *);
+void begin_struct(Message *);
 void put32(Message *, uint32_t);
 void put64(Message *, uint64_t);
 void put_text(Message *, const char *);

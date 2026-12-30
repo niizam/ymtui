@@ -16,9 +16,11 @@ typedef struct {
 } Results;
 
 void parse_results(Results *, const char *);
-bool start_search(const char *, Results *);
-bool searching(void);
-void cancel_search(void);
+typedef enum { UI_SEARCH, BUS_SEARCH } SearchSlot;
+bool valid_id(const char *id);
+bool start_search(SearchSlot slot, const char *, Results *);
+bool searching(SearchSlot slot);
+void cancel_search(SearchSlot slot);
 /* Advances HTTP and waits for input on fd (-1 for batch mode). */
-int pump(int fd, int timeout_ms);
+int pump(SearchSlot slot, int fd, int timeout_ms);
 #endif
