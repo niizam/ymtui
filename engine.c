@@ -1,6 +1,7 @@
 #include "tracks.h"
 #include "engine.h"
 #include "json.h"
+#include "http_buffer.h"
 #include <curl/curl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,25 +81,10 @@ typedef struct {
   CURL *easy;
   struct curl_slist *headers;
   Results *out;
-  char *body;
-  size_t used;
+  HttpBuffer response;
 } Request;
 static Request requests[2];
 
-static size_t receive(char *data, size_t size, size_t count, void *ctx) {
-  Request *req = ctx;
-  size_t n = size * count;
-  if (n > 8 * 1024 * 1024 - req->used)
-    return 0;
-  char *buf = realloc(req->body, req->used + n + 1);
-  if (!buf)
-    return 0;
-  req->body = buf;
-  memcpy(buf + req->used, data, n);
-  req->used += n;
-  buf[req->used] = 0;
-  return n;
-}
 bool searching(SearchSlot slot) { return requests[slot].multi != NULL; }
 void cancel_search(SearchSlot slot) {
   Request *req = &requests[slot];
@@ -109,7 +95,7 @@ void cancel_search(SearchSlot slot) {
   if (req->multi)
     curl_multi_cleanup(req->multi);
   curl_slist_free_all(req->headers);
-  free(req->body);
+  free(req->response.data);
   memset(req, 0, sizeof *req);
 }
 bool start_search(SearchSlot slot, const char *query, Results *out) {
@@ -117,6 +103,7 @@ bool start_search(SearchSlot slot, const char *query, Results *out) {
   cancel_search(slot);
   *out = (Results){0};
   req->out = out;
+  req->response.limit = 8 * 1024 * 1024;
   req->multi = curl_multi_init();
   req->easy = curl_easy_init();
   req->headers = curl_slist_append(NULL, "Content-Type: application/json");
@@ -137,8 +124,8 @@ bool start_search(SearchSlot slot, const char *query, Results *out) {
           "https://music.youtube.com/youtubei/v1/search?prettyPrint=false") ||
       curl_easy_setopt(c, CURLOPT_HTTPHEADER, req->headers) ||
       curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, post) ||
-      curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive) ||
-      curl_easy_setopt(c, CURLOPT_WRITEDATA, req) ||
+      curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive_text) ||
+      curl_easy_setopt(c, CURLOPT_WRITEDATA, &req->response) ||
       curl_easy_setopt(c, CURLOPT_TIMEOUT, 18L) ||
       curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L) ||
       curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "") ||
@@ -170,7 +157,7 @@ int pump(SearchSlot slot, int fd, int timeout_ms) {
       snprintf(r->error, sizeof r->error, "YouTube Music returned HTTP %ld",
                status);
     else
-      parse_results(r, req->body ? req->body : "");
+      parse_results(r, req->response.data ? req->response.data : "");
     cancel_search(slot);
     return 0;
   }

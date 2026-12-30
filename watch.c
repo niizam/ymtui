@@ -1,26 +1,22 @@
 #define _POSIX_C_SOURCE 200809L
-#include "tracks.h"
 #include "watch.h"
+#include "http_buffer.h"
 #include "json.h"
 #include "roman.h"
+#include "tracks.h"
 #include <curl/curl.h>
+#include <curl/mprintf.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <stddef.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define MUSIC "https://music.youtube.com"
 #define CLIENT_VERSION "1.20261213.16.00"
-typedef struct {
-  char *data;
-  size_t size;
-} Buffer;
 
 static void append(char *dest, size_t cap, const char *text) {
   size_t used = strlen(dest);
@@ -108,10 +104,9 @@ void parse_watch_shell(Watch *w, const char *data, char *playlist, size_t psize,
 void parse_watch_queue(WatchList *out, const char *data, bool continuation) {
   JsonDoc doc = json_parse(data);
   Json *root = doc.root;
-  Json *panel = continuation
-                    ? get(get(root, "continuationContents"),
-                          "playlistPanelContinuation")
-                    : get(panel_of(root), "playlistPanelRenderer");
+  Json *panel = continuation ? get(get(root, "continuationContents"),
+                                   "playlistPanelContinuation")
+                             : get(panel_of(root), "playlistPanelRenderer");
   Json *items = get(panel, "contents");
   for (size_t i = 0; i < length(items); i++) {
     Json *v = get(at(items, i), "playlistPanelVideoRenderer");
@@ -186,8 +181,7 @@ void parse_related(WatchList *out, const char *data) {
   for (size_t i = 0; i < length(sections); i++) {
     Json *shelf = get(at(sections, i), "musicCarouselShelfRenderer");
     Json *items = get(shelf, "contents");
-    if (!length(items) ||
-        !get(at(items, 0), "musicResponsiveListItemRenderer"))
+    if (!length(items) || !get(at(items, 0), "musicResponsiveListItemRenderer"))
       continue;
     for (size_t j = 0; j < length(items); j++) {
       Json *row = get(at(items, j), "musicResponsiveListItemRenderer");
@@ -220,41 +214,27 @@ void parse_related(WatchList *out, const char *data) {
   json_free(&doc);
 }
 
-static size_t receive(char *data, size_t size, size_t count, void *opaque) {
-  Buffer *b = opaque;
-  size_t n = size * count;
-  if (n > 16 * 1024 * 1024 - b->size)
-    return 0;
-  char *p = realloc(b->data, b->size + n + 1);
-  if (!p)
-    return 0;
-  b->data = p;
-  memcpy(p + b->size, data, n);
-  b->size += n;
-  p[b->size] = 0;
-  return n;
-}
-
 // POST an InnerTube request as the YouTube Music web client (WEB_REMIX).
-static char *innertube(CURL *curl, const char *endpoint, const char *payload,
+static const char client_context[] =
+    "{\"context\":{\"client\":{\"clientName\":\"WEB_REMIX\","
+    "\"clientVersion\":\"" CLIENT_VERSION "\",\"hl\":\"en\"}},";
+
+// Takes ownership of a request body allocated by curl_maprintf.
+static char *innertube(CURL *curl, const char *endpoint, char *body,
                        char error[160]) {
-  static const char context[] =
-      "{\"context\":{\"client\":{\"clientName\":\"WEB_REMIX\","
-      "\"clientVersion\":\"" CLIENT_VERSION "\",\"hl\":\"en\"}},";
-  char *body = malloc(sizeof context + strlen(payload) + 1);
   if (!body) {
     strcpy(error, "Out of memory");
     return NULL;
   }
-  sprintf(body, "%s%s", context, payload);
   char url[128];
-  snprintf(url, sizeof url, MUSIC "/youtubei/v1/%s?prettyPrint=false", endpoint);
-  Buffer response = {0};
+  snprintf(url, sizeof url, MUSIC "/youtubei/v1/%s?prettyPrint=false",
+           endpoint);
+  HttpBuffer response = {.limit = 16 * 1024 * 1024};
   curl_easy_setopt(curl, CURLOPT_URL, url);
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
   CURLcode code = curl_easy_perform(curl);
-  free(body);
+  curl_free(body);
   long status = 0;
   curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
   if (code != CURLE_OK) {
@@ -270,13 +250,66 @@ static char *innertube(CURL *curl, const char *endpoint, const char *payload,
   return NULL;
 }
 
-static char *quoted_pair(const char *key, const char *value) {
-  char *quoted = json_quote(value);
-  char *pair = quoted ? malloc(strlen(quoted) + strlen(key) + 5) : NULL;
-  if (pair)
-    sprintf(pair, ",\"%s\":%s", key, quoted);
+// The watch page supplies the parameters for the radio request and the
+// browse IDs for the two text tabs.
+typedef struct {
+  char playlist[128], params[1024], context[2048];
+  char lyrics[128], related[128];
+} WatchPage;
+
+static bool load_page(CURL *curl, const char *video, Watch *out,
+                      WatchPage *page) {
+  char *body = curl_maprintf(
+      "%s\"enablePersistentPlaylistPanel\":true,"
+      "\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\",\"videoId\":%s,"
+      "\"isAudioOnly\":true,\"responsiveSignals\":{"
+      "\"videoInteraction\":[]},\"queueContextParams\":\"\"}",
+      client_context, video);
+  char *data = innertube(curl, "next", body, out->error);
+  if (!data)
+    return false;
+  parse_watch_shell(out, data, page->playlist, sizeof page->playlist,
+                    page->params, sizeof page->params, page->context,
+                    sizeof page->context, page->lyrics, sizeof page->lyrics,
+                    page->related, sizeof page->related);
+  free(data);
+  return !*out->error;
+}
+
+static void load_radio(CURL *curl, const char *video, Watch *out,
+                       const WatchPage *page) {
+  char *playlist = json_quote(page->playlist);
+  char *params = json_quote(page->params);
+  char *context = json_quote(page->context);
+  char *body = NULL;
+  if (playlist && params && context) {
+    body = curl_maprintf(
+        "%s\"enablePersistentPlaylistPanel\":true,"
+        "\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\",\"playlistId\":%s%s%"
+        "s,"
+        "\"isAudioOnly\":true,\"responsiveSignals\":{"
+        "\"videoInteraction\":[{\"queueImpress\":{},\"videoId\":%s,"
+        "\"queueIndex\":0}]},\"queueContextParams\":%s}",
+        client_context, playlist, *page->params ? ",\"params\":" : "",
+        *page->params ? params : "", video, context);
+  }
+  free(playlist);
+  free(params);
+  free(context);
+  char *data = innertube(curl, "next", body, out->error);
+  if (data) {
+    parse_watch_queue(&out->queue, data, false);
+    free(data);
+  }
+}
+
+static char *browse(CURL *curl, const char *id, char error[160]) {
+  char *quoted = json_quote(id);
+  char *body = quoted
+                   ? curl_maprintf("%s\"browseId\":%s}", client_context, quoted)
+                   : NULL;
   free(quoted);
-  return pair;
+  return innertube(curl, "browse", body, error);
 }
 
 void watch_free(Watch *w) {
@@ -289,6 +322,7 @@ static void load_parts(const char *id, Watch *out, bool radio, bool lyrics,
                        bool related) {
   watch_free(out);
   snprintf(out->id, sizeof out->id, "%s", id);
+  char *video = json_quote(id);
   CURL *curl = curl_easy_init();
   struct curl_slist *headers =
       curl_slist_append(NULL, "Content-Type: application/json");
@@ -296,110 +330,42 @@ static void load_parts(const char *id, Watch *out, bool radio, bool lyrics,
   headers = curl_slist_append(headers, "X-YouTube-Client-Name: 67");
   headers =
       curl_slist_append(headers, "X-YouTube-Client-Version: " CLIENT_VERSION);
-  if (!curl || !headers) {
+  if (!video || !curl || !headers) {
     strcpy(out->error, "Cannot initialize request");
     goto done;
   }
   curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_text);
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_REFERER, MUSIC "/");
 
-  char playlist[128], params[1024], context[2048], lyrics_id[128];
-  char related_id[128];
-  char *video = quoted_pair("videoId", id);
-  char *payload =
-      video ? malloc(strlen(video) + 256) : NULL;
-  if (!payload) {
-    free(video);
-    strcpy(out->error, "Out of memory");
+  WatchPage page;
+  if (!load_page(curl, video, out, &page))
     goto done;
-  }
-  sprintf(payload,
-          "\"enablePersistentPlaylistPanel\":true,"
-          "\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\"%s,"
-          "\"isAudioOnly\":true,\"responsiveSignals\":{"
-          "\"videoInteraction\":[]},\"queueContextParams\":\"\"}",
-          video);
-  free(video);
-  char *data = innertube(curl, "next", payload, out->error);
-  free(payload);
-  if (!data)
-    goto done;
-  parse_watch_shell(out, data, playlist, sizeof playlist, params,
-                    sizeof params, context, sizeof context, lyrics_id,
-                    sizeof lyrics_id, related_id, sizeof related_id);
-  free(data);
+  if (radio && *page.playlist)
+    load_radio(curl, video, out, &page);
 
-  if (radio && *playlist && !*out->error) {
-    char *list = quoted_pair("playlistId", playlist);
-    char *extra = *params ? quoted_pair("params", params) : strdup("");
-    char *qc = quoted_pair("queueContextParams", context);
-    video = quoted_pair("videoId", id);
-    payload = list && extra && qc && video
-                  ? malloc(strlen(list) + strlen(extra) + strlen(qc) +
-                           strlen(video) + 256)
-                  : NULL;
-    if (payload)
-      sprintf(payload,
-              "\"enablePersistentPlaylistPanel\":true,"
-              "\"tunerSettingValue\":\"AUTOMIX_SETTING_NORMAL\"%s%s,"
-              "\"isAudioOnly\":true,\"responsiveSignals\":{"
-              "\"videoInteraction\":[{\"queueImpress\":{},%s,"
-              "\"queueIndex\":0}]}%s}",
-              list, extra, video + 1, qc);
-    free(list);
-    free(extra);
-    free(qc);
-    free(video);
-    if (!payload)
-      strcpy(out->error, "Out of memory");
-    else {
-      data = innertube(curl, "next", payload, out->error);
-      free(payload);
-      if (data) {
-        parse_watch_queue(&out->queue, data, false);
-        free(data);
-      }
+  // A failed optional tab must not discard a usable radio queue.
+  char ignored[160];
+  char *error = radio ? ignored : out->error;
+  if (lyrics && *page.lyrics) {
+    char *data = browse(curl, page.lyrics, error);
+    if (data) {
+      parse_lyrics(out, data);
+      free(data);
     }
   }
-  // Lyrics and recommendations are optional; keep the queue on failure.
-  char ignored[160];
-  if (lyrics && *lyrics_id) {
-    payload = quoted_pair("browseId", lyrics_id);
-    if (payload) {
-      memmove(payload, payload + 1, strlen(payload));
-      size_t n = strlen(payload);
-      payload[n] = '}';
-      payload[n + 1] = 0;
-      data = innertube(curl, "browse", payload, radio ? ignored : out->error);
-      free(payload);
-      if (data) {
-        parse_lyrics(out, data);
-        free(data);
-      }
-    } else if (!radio)
-      strcpy(out->error, "Out of memory");
-  }
-  if (related && *related_id) {
-    payload = quoted_pair("browseId", related_id);
-    if (payload) {
-      memmove(payload, payload + 1, strlen(payload));
-      size_t n = strlen(payload);
-      payload[n] = '}';
-      payload[n + 1] = 0;
-      data = innertube(curl, "browse", payload, radio ? ignored : out->error);
-      free(payload);
-      if (data) {
-        parse_related(&out->recommended, data);
-        free(data);
-      }
-    } else if (!radio)
-      strcpy(out->error, "Out of memory");
+  if (related && *page.related) {
+    char *data = browse(curl, page.related, error);
+    if (data) {
+      parse_related(&out->recommended, data);
+      free(data);
+    }
   }
 done:
+  free(video);
   curl_easy_cleanup(curl);
   curl_slist_free_all(headers);
 }
@@ -410,7 +376,6 @@ void watch_load(const char *id, Watch *out, bool full) {
 
 static struct {
   pid_t pid;
-  int fd;
   FILE *file;
 } jobs[PREVIEW_JOB + PREVIEW_COUNT];
 
@@ -422,7 +387,7 @@ static void cancel_job(int which) {
     fclose(jobs[which].file);
   }
   jobs[which].pid = 0;
-  jobs[which].fd = -1;
+  jobs[which].file = NULL;
 }
 void watch_cancel(void) {
   cancel_job(QUEUE_JOB);
@@ -494,7 +459,6 @@ static bool start_job(int which, const char *id) {
   }
   jobs[which].pid = pid;
   jobs[which].file = file;
-  jobs[which].fd = fileno(file);
   return true;
 }
 bool watch_start(const char *id) { return start_job(QUEUE_JOB, id); }
@@ -511,7 +475,7 @@ static bool poll_job(int which, Watch *out) {
     return false;
   watch_free(out);
   size_t n = 0;
-  int fd = jobs[which].fd;
+  int fd = fileno(jobs[which].file);
   size_t limit =
       which == PREVIEW_JOB + ROMAN_TEXT ? 4 * LYRICS_LIMIT : LYRICS_LIMIT;
   bool ok = done == jobs[which].pid && WIFEXITED(status) &&
@@ -528,7 +492,6 @@ static bool poll_job(int which, Watch *out) {
          read_all(fd, out->error, sizeof out->error);
   fclose(jobs[which].file);
   jobs[which].pid = 0;
-  jobs[which].fd = -1;
   jobs[which].file = NULL;
   if (!ok) {
     watch_free(out);

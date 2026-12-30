@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "playback.h"
 #include "json.h"
+#include "http_buffer.h"
 #include "state.h"
 #include <curl/curl.h>
 #include <dirent.h>
@@ -20,10 +21,6 @@
 #endif
 #include <unistd.h>
 
-typedef struct {
-  char *data;
-  size_t size;
-} Buffer;
 static long long expected;
 static Track details;
 Player player = {.volume = 80};
@@ -110,21 +107,6 @@ void playback_library(Results *list) {
   scan(list, NULL, NULL);
 }
 
-static size_t receive(void *ptr, size_t size, size_t count, void *opaque) {
-  Buffer *b = opaque;
-  size_t n = size * count;
-  if (n > 8 * 1024 * 1024 - b->size)
-    return 0;
-  char *p = realloc(b->data, b->size + n + 1);
-  if (!p)
-    return 0;
-  b->data = p;
-  memcpy(p + b->size, ptr, n);
-  b->size += n;
-  p[b->size] = 0;
-  return n;
-}
-
 static char *find_url(const char *data, char error[192]) {
   JsonDoc doc = json_parse(data);
   Json *root = doc.root;
@@ -175,7 +157,7 @@ done:
 // Keep the watch page and player request in one fresh, in-memory session.
 static char *watch_visitor(CURL *curl, const char *id) {
   char page[96];
-  Buffer html = {0};
+  HttpBuffer html = {.limit = 8 * 1024 * 1024};
   snprintf(page, sizeof page, "https://www.youtube.com/watch?v=%s", id);
   curl_easy_setopt(curl, CURLOPT_URL, page);
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &html);
@@ -216,7 +198,7 @@ static FetchResult player_url(const char *id, char **url, char error[192]) {
   curl_easy_setopt(curl, CURLOPT_COOKIELIST,
                    ".youtube.com\tTRUE\t/\tFALSE\t0\tPREF\thl=en&tz=UTC");
   curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_text);
   curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -268,7 +250,7 @@ static FetchResult player_url(const char *id, char **url, char error[192]) {
   curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body);
   long status = 0;
   for (int attempt = 0; attempt < 3; attempt++) {
-    Buffer response = {0};
+    HttpBuffer response = {.limit = 8 * 1024 * 1024};
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
     CURLcode code = curl_easy_perform(curl);
     status = 0;

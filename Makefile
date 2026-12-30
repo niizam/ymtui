@@ -21,6 +21,7 @@ main.o mpris.o: mpris.h
 main.o mpris.o queue_bus.o: queue_bus.h
 main.o mpris.o queue_bus.o bus.o: bus.h
 engine.o playback.o json.o test.o state.o watch.o roman.o: json.h
+engine.o playback.o roman.o watch.o: http_buffer.h
 json.o: vendor/hojson.h
 output.o audio.o: output.h vendor/miniaudio.h
 

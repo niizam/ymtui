@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "roman.h"
+#include "http_buffer.h"
 #include "json.h"
 #include <curl/curl.h>
 #include <errno.h>
@@ -11,7 +12,8 @@
 #include <unistd.h>
 
 #define ROMAN_PREFIX                                                           \
-  "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&q="
+  "https://clients5.google.com/translate_a/"                                   \
+  "single?client=dict-chrome-ex&sl=auto&q="
 #define ROMAN_SUFFIX "&dj=1&ie=UTF-8&oe=UTF-8&dt=rm"
 
 typedef struct {
@@ -38,9 +40,9 @@ static void puts_text(Text *t, const char *s) { put(t, s, strlen(s)); }
 static size_t decode(const unsigned char *s, size_t n, unsigned *cp) {
   *cp = s[0];
   size_t len = s[0] >= 0xf0 && s[0] <= 0xf4 ? 4
-               : s[0] >= 0xe0              ? 3
-               : s[0] >= 0xc0              ? 2
-                                           : 1;
+               : s[0] >= 0xe0               ? 3
+               : s[0] >= 0xc0               ? 2
+                                            : 1;
   if (len == 1 || len > n || s[0] > 0xf4)
     return 1;
   unsigned c = s[0] & (0x7f >> len);
@@ -154,13 +156,24 @@ static void encode(Text *t, const char *s, size_t n) {
     }
   }
 }
-static size_t receive(char *data, size_t size, size_t count, void *opaque) {
-  Text *t = opaque;
-  size_t n = size * count;
-  if (n > 8 * 1024 * 1024 - t->size)
-    return 0;
-  put(t, data, n);
-  return t->failed ? 0 : n;
+static char *fetch_roman(CURL *curl, const char *url, char error[160]) {
+  HttpBuffer response = {.limit = 8 * 1024 * 1024};
+  curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+  CURLcode code = curl_easy_perform(curl);
+  long status = 0;
+  curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+  if (code != CURLE_OK)
+    snprintf(error, 160, "Romanization failed: %.100s",
+             curl_easy_strerror(code));
+  else if (status != 200)
+    snprintf(error, 160, "Romanization failed: HTTP %ld", status);
+  else if (response.data)
+    return response.data;
+  else
+    strcpy(error, "Romanization failed: unexpected response");
+  free(response.data);
+  return NULL;
 }
 
 typedef struct {
@@ -171,40 +184,11 @@ typedef struct {
   size_t length, line, size;
 } Segment;
 
-static char *romanize(const char *lyrics, char error[160], RomanFetch fetch) {
-  size_t count = 1;
-  for (const char *p = lyrics; *p; p++)
-    if (*p == '\n')
-      count++;
-  Line *lines = calloc(count, sizeof *lines);
-  char **out = calloc(count, sizeof *out);
-  size_t max_segments = strlen(lyrics) + 1;
-  Segment *segments = calloc(max_segments, sizeof *segments);
-  size_t *map = calloc(max_segments, sizeof *map);
-  char *result = NULL;
-  CURL *curl = curl_easy_init();
+// Split long CJK lines only at UTF-8 boundaries. Each segment remembers
+// its original line so the response can restore the original layout.
+static size_t split_lines(const char *lyrics, Line *lines, size_t count,
+                          Segment *segments, size_t capacity) {
   size_t nsegments = 0;
-
-  // Google joins newline-separated input, so insert a separator that survives.
-  const char *separator = "|";
-  char numeric[32] = "9876543210";
-  if (strchr(lyrics, '|') || strstr(lyrics, "｜")) {
-    for (unsigned i = 1; strstr(lyrics, numeric); i++)
-      snprintf(numeric, sizeof numeric, "9876543210%u", i);
-    separator = numeric;
-  }
-
-  if (!lines || !out || !segments || !map || !curl) {
-    strcpy(error, "Cannot initialize romanization");
-    goto done;
-  }
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive);
-  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
-  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-
-  size_t capacity = ROMAN_URL_LIMIT - strlen(ROMAN_PREFIX) - strlen(ROMAN_SUFFIX);
-  size_t sep_size = encoded(" ", 1) * 2 + encoded(separator, strlen(separator));
   size_t start = 0;
   for (size_t i = 0; i < count; i++) {
     const char *nl = strchr(lyrics + start, '\n');
@@ -228,14 +212,51 @@ static char *romanize(const char *lyrics, char error[160], RomanFetch fetch) {
         p += n;
       }
       if (limit > seg)
-        segments[nsegments++] =
-            (Segment){lyrics + seg, limit - seg, i, used};
+        segments[nsegments++] = (Segment){lyrics + seg, limit - seg, i, used};
     }
     start = end + 1;
   }
+  return nsegments;
+}
+
+char *romanize_with(const char *lyrics, char error[160], RomanFetch fetch) {
+  size_t count = 1;
+  for (const char *p = lyrics; *p; p++)
+    if (*p == '\n')
+      count++;
+  Line *lines = calloc(count, sizeof *lines);
+  char **out = calloc(count, sizeof *out);
+  size_t max_segments = strlen(lyrics) + 1;
+  Segment *segments = calloc(max_segments, sizeof *segments);
+  size_t *map = calloc(max_segments, sizeof *map);
+  char *result = NULL;
+  CURL *curl = curl_easy_init();
+
+  // Google joins newline-separated input, so insert a separator that survives.
+  const char *separator = "|";
+  char numeric[32] = "9876543210";
+  if (strchr(lyrics, '|') || strstr(lyrics, "｜")) {
+    for (unsigned i = 1; strstr(lyrics, numeric); i++)
+      snprintf(numeric, sizeof numeric, "9876543210%u", i);
+    separator = numeric;
+  }
+
+  if (!lines || !out || !segments || !map || !curl) {
+    strcpy(error, "Cannot initialize romanization");
+    goto done;
+  }
+  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, receive_text);
+  curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+  curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+
+  size_t capacity =
+      ROMAN_URL_LIMIT - strlen(ROMAN_PREFIX) - strlen(ROMAN_SUFFIX);
+  size_t sep_size = encoded(" ", 1) * 2 + encoded(separator, strlen(separator));
+  size_t nsegments = split_lines(lyrics, lines, count, segments, capacity);
 
   for (size_t first = 0; first < nsegments;) {
-    Text url = {0}, response = {0};
+    Text url = {0};
     puts_text(&url, ROMAN_PREFIX);
     size_t last = first, used = 0;
     while (last < nsegments) {
@@ -258,38 +279,17 @@ static char *romanize(const char *lyrics, char error[160], RomanFetch fetch) {
       free(url.data);
       goto done;
     }
-    bool ok = false;
-    if (fetch) {
-      char *data = fetch(url.data, error);
-      free(url.data);
-      if (data) {
-        puts_text(&response, data);
-        free(data);
-        ok = !response.failed;
-      }
-    } else {
-      curl_easy_setopt(curl, CURLOPT_URL, url.data);
-      curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-      CURLcode code = curl_easy_perform(curl);
-      free(url.data);
-      long status = 0;
-      curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-      if (code != CURLE_OK)
-        snprintf(error, 160, "Romanization failed: %.100s",
-                 curl_easy_strerror(code));
-      else if (status != 200)
-        snprintf(error, 160, "Romanization failed: HTTP %ld", status);
-      else
-        ok = true;
-    }
-    if (ok && !roman_map(response.data ? response.data : "", separator, map,
-                         last - first, out)) {
-      strcpy(error, "Romanization failed: unexpected response");
-      ok = false;
-    }
-    free(response.data);
-    if (!ok)
+    char *response =
+        fetch ? fetch(url.data, error) : fetch_roman(curl, url.data, error);
+    free(url.data);
+    if (!response)
       goto done;
+    bool mapped = roman_map(response, separator, map, last - first, out);
+    free(response);
+    if (!mapped) {
+      strcpy(error, "Romanization failed: unexpected response");
+      goto done;
+    }
     first = last;
   }
 
@@ -323,10 +323,6 @@ done:
   return result;
 }
 
-char *romanize_with(const char *lyrics, char error[160], RomanFetch fetch) {
-  return romanize(lyrics, error, fetch);
-}
-
 static struct {
   pid_t pid;
   FILE *file;
@@ -357,7 +353,7 @@ bool roman_start(const char *lyrics) {
   if (!pid) {
     signal(SIGTERM, SIG_DFL);
     char error[160] = "Romanization failed";
-    char *result = romanize(lyrics, error, NULL);
+    char *result = romanize_with(lyrics, error, NULL);
     bool ok = fputc(result ? 1 : 0, file) != EOF &&
               fputs(result ? result : error, file) != EOF && fflush(file) == 0;
     _exit(ok ? 0 : 1);
@@ -382,7 +378,8 @@ bool roman_poll(char **result, char error[160]) {
     if (size > 0 && fseek(job.file, 0, SEEK_SET) == 0) {
       char *data = calloc((size_t)size, 1);
       int kind = fgetc(job.file);
-      if (data && fread(data, 1, (size_t)size - 1, job.file) == (size_t)size - 1) {
+      if (data &&
+          fread(data, 1, (size_t)size - 1, job.file) == (size_t)size - 1) {
         if (kind == 1) {
           *result = data;
           data = NULL;
