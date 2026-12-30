@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "state.h"
 #include "json.h"
+#include "tracks.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,69 +24,89 @@ bool cache_path(char path[PATH_MAX], const char *id) {
   return valid_id(id) && base(dir) && directory(dir, "/ytm/cache") &&
          snprintf(path, PATH_MAX, "%s/%s.webm", dir, id) < PATH_MAX;
 }
-static bool write_track(FILE *f, const Track *t, char kind) {
-  const char *keys[] = {"id",    "title",    "artists",
-                        "album", "duration", "thumbnail"};
-  const char *fields[] = {t->id,    t->title,    t->artists,
-                          t->album, t->duration, t->thumbnail};
-  if (kind)
-    fprintf(f, "{\"kind\":\"%c\"", kind);
-  for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
-    char *value = json_quote(fields[i]);
-    if (!value)
-      return false;
-    fprintf(f, ",\"%s\":%s", keys[i], value);
-    free(value);
-  }
-  return fputs("}\n", f) >= 0;
-}
-// Stage each file beside its destination so an interrupted write leaves the old copy intact.
-static bool store(const Queue *q, const Results *saved,
-                  const Session *session) {
-  char dir[PATH_MAX], path[PATH_MAX], tmp[PATH_MAX];
+
+// Write beside the destination so rename publishes only a complete file.
+typedef struct {
+  char path[PATH_MAX], temp[PATH_MAX];
+  FILE *stream;
+} StateFile;
+
+static bool open_state_file(StateFile *file, const char *name) {
+  char dir[PATH_MAX];
   if (!base(dir) ||
-      snprintf(path, sizeof path, "%s/%s", dir,
-               session ? "state"
-               : q     ? "queue"
-                       : "saved") >= PATH_MAX ||
-      snprintf(tmp, sizeof tmp, "%s.XXXXXX", path) >= PATH_MAX)
+      snprintf(file->path, PATH_MAX, "%s/%s", dir, name) >= PATH_MAX ||
+      snprintf(file->temp, PATH_MAX, "%s.XXXXXX", file->path) >= PATH_MAX)
     return false;
-  int fd = mkstemp(tmp);
+
+  int fd = mkstemp(file->temp);
   if (fd < 0)
     return false;
-  FILE *f = fdopen(fd, "w");
-  bool ok = f != NULL;
-  if (f) {
-    if (session) {
-      fprintf(f,
-              "{\"version\":1,\"volume\":%d,\"shuffle\":%d,\"repeat\":%d,"
-              "\"position_ms\":%d,\"duration_ms\":%d",
-              session->volume, session->shuffle, session->repeat, session->ms,
-              session->total);
-      ok = write_track(f, &session->track, 0);
-    } else {
-      size_t count = q ? q->count : saved->count;
-      for (size_t i = 0; ok && i < count; i++)
-        ok = write_track(f, q ? &q->tracks[i] : &saved->tracks[i],
-                         q ? q->kind[i] : '+');
-    }
-    if (ferror(f))
-      ok = false;
-    if (fclose(f))
-      ok = false;
-  } else
-    close(fd);
-  if (ok && !rename(tmp, path))
+  file->stream = fdopen(fd, "w");
+  if (file->stream)
     return true;
-  unlink(tmp);
+  close(fd);
+  unlink(file->temp);
   return false;
 }
+
+static bool finish_state_file(StateFile *file, bool ok) {
+  if (ferror(file->stream))
+    ok = false;
+  if (fclose(file->stream))
+    ok = false;
+  if (ok && !rename(file->temp, file->path))
+    return true;
+  unlink(file->temp);
+  return false;
+}
+
+// Both session and list records end with the same track fields.
+static bool finish_record(FILE *stream, const Track *t) {
+  const struct {
+    const char *key, *text;
+  } fields[] = {{"id", t->id},
+                {"title", t->title},
+                {"artists", t->artists},
+                {"album", t->album},
+                {"duration", t->duration},
+                {"thumbnail", t->thumbnail}};
+  for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
+    char *value = json_quote(fields[i].text);
+    if (!value)
+      return false;
+    fprintf(stream, ",\"%s\":%s", fields[i].key, value);
+    free(value);
+  }
+  return fputs("}\n", stream) >= 0;
+}
+
 bool state_store(const Queue *q, const Results *saved) {
-  return store(q, saved, NULL);
+  StateFile file;
+  if (!open_state_file(&file, q ? "queue" : "saved"))
+    return false;
+  const Track *tracks = q ? q->tracks : saved->tracks;
+  size_t count = q ? q->count : saved->count;
+  for (size_t i = 0; i < count; i++) {
+    fprintf(file.stream, "{\"kind\":\"%c\"", q ? q->kind[i] : '+');
+    if (!finish_record(file.stream, &tracks[i]))
+      return finish_state_file(&file, false);
+  }
+  return finish_state_file(&file, true);
 }
+
 bool session_store(const Session *session) {
-  return store(NULL, NULL, session);
+  StateFile file;
+  if (!open_state_file(&file, "state"))
+    return false;
+  fprintf(file.stream,
+          "{\"version\":1,\"volume\":%d,\"shuffle\":%d,\"repeat\":%d,"
+          "\"position_ms\":%d,\"duration_ms\":%d",
+          session->volume, session->shuffle, session->repeat, session->ms,
+          session->total);
+  bool ok = finish_record(file.stream, &session->track);
+  return finish_state_file(&file, ok);
 }
+
 static void read_track(Json *j, Track *t) {
   const char *id = str(j, "id");
   strcpy(t->id, id);
@@ -146,12 +167,8 @@ static bool read_list(const char *dir, const char *name, Track *tracks,
     JsonDoc doc = json_parse(line);
     Json *j = doc.root;
     const char *id = str(j, "id"), *kind = str(j, "kind");
-    bool duplicate = false;
-    for (size_t i = 0; i < *count; i++)
-      if (!strcmp(tracks[i].id, id))
-        duplicate = true;
-    if (!valid_id(id) || strlen(kind) != 1 || !strchr("+*~", *kind) || duplicate ||
-        *count == limit)
+    if (*count == limit || !valid_id(id) || strlen(kind) != 1 ||
+        !strchr("+*~", *kind) || track_index(tracks, *count, id) < *count)
       ok = false;
     else {
       Track *t = &tracks[*count];

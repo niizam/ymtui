@@ -1,3 +1,4 @@
+#include "tracks.h"
 #include "engine.h"
 #include "json.h"
 #include <curl/curl.h>
@@ -25,9 +26,8 @@ static void parse_track(Results *out, Json *row) {
     id = str(get(get(first, "navigationEndpoint"), "watchEndpoint"), "videoId");
   if (!valid_id(id) || !*str(first, "text"))
     return;
-  for (size_t i = 0; i < out->count; i++)
-    if (!strcmp(out->tracks[i].id, id))
-      return;
+  if (track_index(out->tracks, out->count, id) < out->count)
+    return;
   Track *t = &out->tracks[out->count++];
   strcpy(t->id, id);
   Json *thumbs = get(
@@ -55,10 +55,7 @@ static void parse_track(Results *out, Json *row) {
     else if (group == 0)
       append(t->artists, sizeof t->artists, s);
   }
-  if (!*t->artists)
-    strcpy(t->artists, "Unknown artist");
-  if (!*t->duration)
-    strcpy(t->duration, "--:--");
+  track_defaults(t);
 }
 void parse_results(Results *out, const char *data) {
   *out = (Results){0};

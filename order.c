@@ -1,31 +1,31 @@
+#include "tracks.h"
 #include "watch.h"
 #include <stdlib.h>
 #include <string.h>
 
 size_t queue_find(const Queue *q, const char *id) {
-  for (size_t i = 0; i < q->count; i++)
-    if (!strcmp(q->tracks[i].id, id))
-      return i;
-  return q->count;
+  return track_index(q->tracks, q->count, id);
 }
 void queue_remove(Queue *q, size_t i) {
   if (i >= q->count)
     return;
-  size_t n = --q->count - i;
+  q->count--;
+  size_t n = q->count - i;
   memmove(q->tracks + i, q->tracks + i + 1, n * sizeof(Track));
   memmove(q->kind + i, q->kind + i + 1, n);
 }
 void queue_insert(Queue *q, size_t i, Track t, char kind) {
   if (i > q->count || q->count == QUEUE_LIMIT)
     return;
-  size_t n = q->count++ - i;
+  size_t n = q->count - i;
   memmove(q->tracks + i + 1, q->tracks + i, n * sizeof t);
   memmove(q->kind + i + 1, q->kind + i, n);
   q->tracks[i] = t;
   q->kind[i] = kind;
+  q->count++;
 }
 void queue_move(Queue *q, size_t from, size_t to) {
-  if (from >= q->count || to >= q->count)
+  if (from == to || from >= q->count || to >= q->count)
     return;
   Track t = q->tracks[from];
   char kind = q->kind[from];
@@ -58,7 +58,7 @@ void order_play(Order *o, const Track *t) {
   o->gap = 0;
   strcpy(o->current, t->id);
 }
-static bool seen(const Order *o, const char *id) {
+static bool played_this_cycle(const Order *o, const char *id) {
   for (size_t i = o->cycle; i < o->used; i++)
     if (!strcmp(o->history[i], id))
       return true;
@@ -69,19 +69,23 @@ size_t order_next(const Queue *q, const Order *o, bool wrap, bool choose) {
   if (priority < q->count && priority != cur)
     return priority;
   if (!o->shuffle) {
-    if (cur == q->count)
-      return o->gap >= q->count ? (wrap ? 0 : q->count) : o->gap;
-    if (cur + 1 < q->count || !wrap)
-      return cur + 1;
-    return 0;
+    // If the current track was removed, continue at its former position.
+    size_t next = cur == q->count ? o->gap : cur + 1;
+    if (next < q->count)
+      return next;
+    return wrap ? 0 : q->count;
   }
-  size_t pick = q->count, n = 0;
+
+  // Reservoir sampling chooses uniformly without building a second list.
+  // Capability checks (choose == false) must not consume random numbers.
+  size_t pick = q->count, candidates = 0;
   for (size_t i = 0; i < q->count; i++) {
-    if (i == cur || (!wrap && seen(o, q->tracks[i].id)))
+    if (i == cur || (!wrap && played_this_cycle(o, q->tracks[i].id)))
       continue;
     if (!choose)
       return i;
-    if (rand() % ++n == 0)
+    candidates++;
+    if (rand() % candidates == 0)
       pick = i;
   }
   return wrap && pick == q->count ? cur : pick;
@@ -103,8 +107,9 @@ size_t order_previous(const Queue *q, Order *o, bool commit) {
   size_t cur = queue_find(q, o->current);
   if (cur == q->count || o->shuffle)
     return q->count;
-  size_t j = cur ? cur - 1 : o->repeat == REPEAT_ALL ? q->count - 1 : q->count;
-  if (commit && j < q->count)
+  if (cur == 0 && o->repeat != REPEAT_ALL)
+    return q->count;
+  if (commit)
     *o->current = 0;
-  return j;
+  return cur ? cur - 1 : q->count - 1;
 }

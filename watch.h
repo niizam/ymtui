@@ -47,7 +47,9 @@ typedef struct {
 } Queue;
 typedef struct {
   char current[12], priority[12], history[QUEUE_LIMIT][12];
-  size_t used, cycle, gap;
+  size_t used;  // Number of entries in history.
+  size_t cycle; // First history entry in this shuffle cycle.
+  size_t gap;   // Next index when the current entry was removed.
   bool shuffle;
   enum Repeat repeat;
 } Order;

@@ -1,4 +1,5 @@
 #define _XOPEN_SOURCE 700
+#include "tracks.h"
 #include "engine.h"
 #include "mpris.h"
 #include "queue_bus.h"
@@ -153,10 +154,7 @@ static void toggle_local(void) {
   refresh_local();
 }
 static size_t index_saved(const Track *t) {
-  for (size_t i = 0; i < saved.count; i++)
-    if (!strcmp(saved.tracks[i].id, t->id))
-      return i;
-  return saved.count;
+  return track_index(saved.tracks, saved.count, t->id);
 }
 static struct RomanCache *roman_cached(void) {
   if (!lyrics.lyrics)
@@ -684,10 +682,12 @@ static Track resolve_track(Track t, size_t index) {
   if (*t.title)
     return t;
   const Results *lists[] = {&songs, &saved, &downloads};
-  for (size_t i = 0; i < sizeof lists / sizeof *lists; i++)
-    for (size_t j = 0; j < lists[i]->count; j++)
-      if (!strcmp(lists[i]->tracks[j].id, t.id))
-        return lists[i]->tracks[j];
+  for (size_t i = 0; i < sizeof lists / sizeof *lists; i++) {
+    const Results *list = lists[i];
+    size_t j = track_index(list->tracks, list->count, t.id);
+    if (j < list->count)
+      return list->tracks[j];
+  }
   if (!strcmp(session.track.id, t.id))
     return session.track;
   strcpy(t.title, t.id);

@@ -81,9 +81,7 @@ static bool scan(Results *list, const char *id, char *path) {
         continue;
       memcpy(t.id, ext - 12, 11);
     }
-    if (strspn(t.id, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTU"
-                     "VWXYZ_-") != 11 ||
-        (id && strcmp(id, t.id)))
+    if (!valid_id(t.id) || (id && strcmp(id, t.id)))
       continue;
     if (id) {
       found = snprintf(path, PATH_MAX, "%s/%s", base, name) < PATH_MAX;

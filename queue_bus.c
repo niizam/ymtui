@@ -1,3 +1,4 @@
+#include "tracks.h"
 #include "queue_bus.h"
 #include "playback.h"
 #include <stdlib.h>
@@ -184,13 +185,16 @@ void queue_bus_poll(void) {
   }
 }
 static Track lookup(const char *id) {
-  const Track *tracks[] = {results.tracks, radio.tracks, related.tracks,
-                           local.tracks};
-  size_t counts[] = {results.count, radio.count, related.count, local.count};
-  for (size_t i = 0; i < sizeof counts / sizeof *counts; i++)
-    for (size_t j = 0; j < counts[i]; j++)
-      if (!strcmp(id, tracks[i][j].id))
-        return tracks[i][j];
+  const struct {
+    const Track *tracks;
+    size_t count;
+  } lists[] = {{results.tracks, results.count}, {radio.tracks, radio.count},
+               {related.tracks, related.count}, {local.tracks, local.count}};
+  for (size_t i = 0; i < sizeof lists / sizeof *lists; i++) {
+    size_t j = track_index(lists[i].tracks, lists[i].count, id);
+    if (j < lists[i].count)
+      return lists[i].tracks[j];
+  }
   Track t = {0};
   strcpy(t.id, id);
   return t;

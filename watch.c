@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#include "tracks.h"
 #include "watch.h"
 #include "json.h"
 #include "roman.h"
@@ -43,27 +44,15 @@ static void thumbnail(Track *t, Json *thumb) {
       strcpy(t->thumbnail, url);
   }
 }
-static bool contains(const WatchList *list, const char *id) {
-  for (size_t i = 0; i < list->count; i++)
-    if (!strcmp(list->tracks[i].id, id))
-      return true;
-  return false;
-}
 static Track *add(WatchList *list, const char *id) {
-  if (!valid_id(id) || list->count >= WATCH_QUEUE_LIMIT || contains(list, id))
+  if (!valid_id(id) || list->count >= WATCH_QUEUE_LIMIT ||
+      track_index(list->tracks, list->count, id) < list->count)
     return NULL;
   Track *t = &list->tracks[list->count++];
   *t = (Track){0};
   strcpy(t->id, id);
   return t;
 }
-static void finish(Track *t) {
-  if (!*t->artists)
-    strcpy(t->artists, "Unknown artist");
-  if (!*t->duration)
-    strcpy(t->duration, "--:--");
-}
-
 static Json *tabs_of(Json *root) {
   return get(get(get(get(get(root, "contents"),
                          "singleColumnMusicWatchNextResultsRenderer"),
@@ -148,7 +137,7 @@ void parse_watch_queue(WatchList *out, const char *data, bool continuation) {
     }
     runs_text(get(v, "lengthText"), t->duration, sizeof t->duration);
     thumbnail(t, get(v, "thumbnail"));
-    finish(t);
+    track_defaults(t);
   }
   json_free(&doc);
 }
@@ -224,7 +213,7 @@ void parse_related(WatchList *out, const char *data) {
               "text"),
           t->album, sizeof t->album);
       thumbnail(t, get(row, "thumbnail"));
-      finish(t);
+      track_defaults(t);
     }
     break;
   }
