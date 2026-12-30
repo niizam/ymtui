@@ -1,4 +1,5 @@
 #include "queue_bus.h"
+#include "playback.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,6 +13,19 @@ const char queue_xml[] =
     "<interface name='" QUEUE_INTERFACE "'>"
     "<method name='Search'><arg name='query' type='s'/>" TRACKS "</method>"
     "<method name='ListQueue'>" TRACKS "</method>"
+    "<method name='ListSaved'>" TRACKS "</method>"
+    "<method name='ListLocal'>" TRACKS "</method>"
+    "<method name='PlaySaved'>" INDEX "</method>"
+    "<method name='PlayLocal'>" INDEX "</method>"
+    "<method name='Save'>" ID "</method>"
+    "<method name='Unsave'>" ID "</method>"
+    "<method name='Download'>" ID "<arg name='directory' type='s'/>"
+    "<arg name='filename' type='s'/><arg name='path' type='s' "
+    "direction='out'/></method>"
+    "<method name='Autoplay'>" ID TRACKS "</method>"
+    "<method name='Recommendations'>" ID TRACKS "</method>"
+    "<method name='StartAutoplay'>" ID "</method>"
+    "<signal name='SavedChanged'/>"
     "<method name='Add'>" ID "</method>"
     "<method name='PlayNext'>" ID "</method>"
     "<method name='Play'>" ID "</method>"
@@ -24,13 +38,44 @@ const char queue_xml[] =
 
 static const Queue *queue;
 static const Order *order;
-static Results results;
-static Call pending;
-static char sender[256];
+static const Results *saved;
+static Results results, local;
+static WatchList lists[PREVIEW_COUNT];
+// Bus frames are recycled on each tick. Only the routing fields survive
+// until an asynchronous operation completes.
+typedef struct {
+  Call call;
+  char sender[256];
+} Pending;
+static Pending search, download, preview[PREVIEW_COUNT];
 
-void queue_bus_init(const Queue *q, const Order *o) {
+static void defer(Pending *p, const Call *c) {
+  strcpy(p->sender, c->sender);
+  p->call = (Call){.sender = p->sender, .serial = c->serial, .flags = c->flags};
+}
+void queue_bus_init(const Queue *q, const Order *o, const Results *library) {
   queue = q;
   order = o;
+  saved = library;
+}
+void queue_bus_close(void) {
+  cancel_search(BUS_SEARCH);
+  preview_cancel();
+}
+void queue_bus_saved_changed(void) {
+  bus_signal(PLAYER_PATH, QUEUE_INTERFACE, "SavedChanged", "", NULL);
+}
+void queue_bus_download_done(const char *error) {
+  if (!download.call.serial)
+    return;
+  if (error)
+    bus_error(&download.call, error);
+  else {
+    Message m = {0};
+    put_text(&m, download_path());
+    bus_reply(&download.call, "s", &m);
+  }
+  download.call.serial = 0;
 }
 void queue_bus_changed(void) {
   bus_signal(PLAYER_PATH, QUEUE_INTERFACE, "QueueChanged", "", NULL);
@@ -69,63 +114,125 @@ static void reply_tracks(Call *c, const Track *tracks, size_t count) {
   free(data);
 }
 
-// The caller's header and body point into the bus receive buffer. Keep only
-// the reply address while libcurl advances independently of the UI search.
 static void search_call(Call *c, const char *query) {
-  if (!query[strspn(query, " \t\r\n")] || strlen(query) >= 512 ||
-      strlen(c->sender) >= sizeof sender) {
+  if (!query[strspn(query, " \t\r\n")] || strlen(query) >= 512)
     bus_error(c, INVALID);
-    return;
-  }
-  if (searching(BUS_SEARCH)) {
+  else if (searching(BUS_SEARCH))
     bus_error(c, ERROR "Busy");
-    return;
-  }
-  if (!start_search(BUS_SEARCH, query, &results)) {
+  else if (!start_search(BUS_SEARCH, query, &results))
     bus_error(c, ERROR "SearchFailed");
-    return;
-  }
-  strcpy(sender, c->sender);
-  pending = (Call){.sender = sender, .serial = c->serial, .flags = c->flags};
+  else
+    defer(&search, c);
+}
+static void preview_call(Call *c, const char *id, enum Preview kind) {
+  if (preview[kind].call.serial)
+    bus_error(c, ERROR "Busy");
+  else if (!preview_start(kind, id))
+    bus_error(c, ERROR "LookupFailed");
+  else
+    defer(&preview[kind], c);
 }
 void queue_bus_poll(void) {
-  if (!searching(BUS_SEARCH))
-    return;
-  pump(BUS_SEARCH, -1, 0);
-  if (searching(BUS_SEARCH))
-    return;
-  if (*results.error)
-    bus_error(&pending, ERROR "SearchFailed");
-  else
-    reply_tracks(&pending, results.tracks, results.count);
+  if (searching(BUS_SEARCH)) {
+    pump(BUS_SEARCH, -1, 0);
+    if (!searching(BUS_SEARCH)) {
+      if (*results.error)
+        bus_error(&search.call, ERROR "SearchFailed");
+      else
+        reply_tracks(&search.call, results.tracks, results.count);
+    }
+  }
+  static Watch response;
+  for (int i = 0; i < PREVIEW_COUNT; i++) {
+    Call *c = &preview[i].call;
+    if (!c->serial || !preview_poll(i, &response))
+      continue;
+    if (*response.error)
+      bus_error(c, ERROR "LookupFailed");
+    else {
+      lists[i] = i == RADIO ? response.queue : response.recommended;
+      reply_tracks(c, lists[i].tracks, lists[i].count);
+    }
+    c->serial = 0;
+  }
 }
-
+static Track lookup(const char *id) {
+  const Track *tracks[] = {results.tracks, lists[RADIO].tracks,
+                           lists[RELATED].tracks, local.tracks};
+  size_t counts[] = {results.count, lists[RADIO].count, lists[RELATED].count,
+                     local.count};
+  for (size_t i = 0; i < sizeof counts / sizeof *counts; i++)
+    for (size_t j = 0; j < counts[i]; j++)
+      if (!strcmp(id, tracks[i][j].id))
+        return tracks[i][j];
+  Track t = {0};
+  strcpy(t.id, id);
+  return t;
+}
 static const struct Method {
   const char *name, *sig;
   enum QueueAction action;
-} methods[] = {{"Add", "s", ADD_ID},       {"PlayNext", "s", NEXT_ID},
-               {"Play", "s", PLAY_ID},     {"PlayAt", "u", PLAY_AT},
-               {"Remove", "u", REMOVE_AT}, {"Move", "uu", MOVE_ENTRY},
-               {"Clear", "", CLEAR_QUEUE}};
+} methods[] = {
+    {"Add", "s", ADD_ID},           {"PlayNext", "s", NEXT_ID},
+    {"Play", "s", PLAY_ID},         {"PlayAt", "u", PLAY_AT},
+    {"Remove", "u", REMOVE_AT},     {"Move", "uu", MOVE_ENTRY},
+    {"Clear", "", CLEAR_QUEUE},     {"Save", "s", SAVE_ID},
+    {"Unsave", "s", UNSAVE_ID},     {"PlaySaved", "u", PLAY_SAVED},
+    {"PlayLocal", "u", PLAY_LOCAL}, {"StartAutoplay", "s", START_AUTOPLAY}};
 
+static bool valid(const Reader *r) { return !r->bad && r->at == r->n; }
 bool queue_bus_call(Call *c) {
   Reader *r = &c->body;
-  if (!strcmp(c->member, "Search")) {
-    const char *query = read_text(r);
-    if (strcmp(c->sig, "s") || r->bad || r->at != r->n)
+  const char *name = c->member;
+  if (strlen(c->sender) >= sizeof search.sender)
+    goto invalid;
+  if (!strcmp(name, "Search") || !strcmp(name, "Autoplay") ||
+      !strcmp(name, "Recommendations")) {
+    const char *text = read_text(r);
+    if (strcmp(c->sig, "s") || !valid(r))
       goto invalid;
-    search_call(c, query);
+    if (!strcmp(name, "Search"))
+      search_call(c, text);
+    else if (valid_id(text))
+      preview_call(c, text, !strcmp(name, "Autoplay") ? RADIO : RELATED);
+    else
+      goto invalid;
     return false;
   }
-  if (!strcmp(c->member, "ListQueue")) {
+  if (!strcmp(name, "ListQueue") || !strcmp(name, "ListSaved") ||
+      !strcmp(name, "ListLocal")) {
     if (*c->sig || r->n)
       goto invalid;
-    reply_tracks(c, queue->tracks, queue->count);
+    if (!strcmp(name, "ListQueue"))
+      reply_tracks(c, queue->tracks, queue->count);
+    else if (!strcmp(name, "ListSaved"))
+      reply_tracks(c, saved->tracks, saved->count);
+    else {
+      playback_library(&local);
+      reply_tracks(c, local.tracks, local.count);
+    }
     return false;
+  }
+  if (!strcmp(name, "Download")) {
+    if (strcmp(c->sig, "sss"))
+      goto invalid;
+    const char *id = read_text(r);
+    const char *dir = read_text(r);
+    const char *file = read_text(r);
+    if (!valid(r) || !valid_id(id) || !*dir || !*file || strchr(file, '/') ||
+        !strcmp(file, ".") || !strcmp(file, "..") || !strcmp(file, ".webm"))
+      goto invalid;
+    Track t = lookup(id);
+    const char *error = queue_download(&t, dir, file);
+    if (error)
+      bus_error(c, error);
+    else
+      defer(&download, c);
+    return true;
   }
   for (size_t i = 0; i < sizeof methods / sizeof *methods; i++) {
     const struct Method *method = &methods[i];
-    if (strcmp(c->member, method->name))
+    if (strcmp(name, method->name))
       continue;
     if (strcmp(c->sig, method->sig))
       goto invalid;
@@ -135,21 +242,25 @@ bool queue_bus_call(Call *c) {
       const char *id = read_text(r);
       if (!valid_id(id))
         goto invalid;
-      strcpy(t.id, id);
-      for (size_t j = 0; j < results.count; j++)
-        if (!strcmp(results.tracks[j].id, id))
-          t = results.tracks[j];
+      t = lookup(id);
     } else if (*c->sig == 'u') {
       from = read32(r);
       if (c->sig[1])
         to = read32(r);
     }
-    if (r->bad || r->at != r->n)
+    if (!valid(r))
       goto invalid;
-    if (*c->sig == 'u' && (from >= queue->count || to >= queue->count)) {
-      bus_error(c, ERROR "OutOfRange");
-      return false;
-    }
+    if (method->action == PLAY_SAVED || method->action == PLAY_LOCAL) {
+      // Use the last ListLocal ordering so a directory change cannot
+      // silently redirect an index to a different track.
+      if (method->action == PLAY_LOCAL && !local.count)
+        playback_library(&local);
+      const Results *list = method->action == PLAY_LOCAL ? &local : saved;
+      if (from >= list->count)
+        goto range;
+      t = list->tracks[from];
+    } else if (*c->sig == 'u' && (from >= queue->count || to >= queue->count))
+      goto range;
     const char *error = queue_command(method->action, &t, from, to);
     if (error)
       bus_error(c, error);
@@ -158,6 +269,9 @@ bool queue_bus_call(Call *c) {
     return true;
   }
   bus_error(c, "org.freedesktop.DBus.Error.UnknownMethod");
+  return false;
+range:
+  bus_error(c, ERROR "OutOfRange");
   return false;
 invalid:
   bus_error(c, INVALID);

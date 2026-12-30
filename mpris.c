@@ -329,7 +329,7 @@ void mpris_init(Order *modes, void (*next)(void), void (*previous)(void),
   bus_open();
 }
 void mpris_close(void) {
-  cancel_search(BUS_SEARCH);
+  queue_bus_close();
   bus_close();
 }
 void mpris_set_track(const Track *track) {

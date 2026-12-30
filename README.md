@@ -134,6 +134,60 @@ Playback methods acknowledge worker startup. Use MPRIS `PlaybackStatus`
 to observe playback. A second simultaneous D-Bus search returns
 `org.ymtui.Queue.Error.Busy`. Invalid positions return `OutOfRange`.
 
+### Saved songs, local playback and downloads over D-Bus
+
+These methods use the same `org.ymtui.Queue` interface and `ymqueue`
+helper above. All four lists use the `ListQueue` row format. The first
+field is a zero-based index within the returned list.
+
+| Method | Input | Effect |
+| --- | --- | --- |
+| `ListSaved` | none | List persistent Saved entries |
+| `ListLocal` | none | Scan the configured library and list up to 50 songs |
+| `PlaySaved` | `u` index | Play from Saved |
+| `PlayLocal` | `u` index | Play a local file from the latest Local listing |
+| `Save`, `Unsave` | `s` video ID | Add to or remove from Saved |
+| `Download` | `sss` video ID, directory, filename | Save the file and return its final path |
+| `Autoplay` | `s` video ID | Preview the first Up next radio batch |
+| `Recommendations` | `s` video ID | Preview songs from the Related tab |
+| `StartAutoplay` | `s` video ID | Play the seed and load Up next and recommendations |
+
+```sh
+id=iqmwMQW0alQ
+ymqueue Save s "$id"
+ymqueue ListSaved
+ymqueue PlaySaved u 0
+ymqueue Unsave s "$id"
+ymqueue ListLocal
+ymqueue PlayLocal u 0
+ymqueue Autoplay s "$id"
+ymqueue Recommendations s "$id"
+ymqueue StartAutoplay s "$id"
+busctl --user --timeout=180s call "$dest" "$path" "$queue" Download sss \
+  "$id" "$HOME/Music" "My custom name"
+
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.ListSaved"
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.PlayLocal" uint32:0
+dbus-send --session --print-reply --dest="$dest" "$path" "$queue.Recommendations" string:"$id"
+dbus-send --session --print-reply --reply-timeout=180000 --dest="$dest" "$path" \
+  "$queue.Download" string:"$id" string:"$HOME/Music" string:"Another name.webm"
+```
+
+`Save` and `Unsave` are idempotent. Listen for `SavedChanged` and refresh
+with `ListSaved`. Call `ListLocal` again after changing files. Selecting
+a local track uses the local file for audio. Saved and Local playback
+start a new automatic queue, keeping explicit picks.
+
+`Autoplay` and `Recommendations` leave playback and the queue untouched.
+Use a returned ID with `Add`, `Save` or `Play`. One lookup of each type
+can run alongside a search and an active download.
+
+`Download` accepts a directory and a separate filename. It adds `.webm`
+if needed, reuses cached or local audio and preserves existing files.
+The reply waits for validation and the final file. Other calls and the
+TUI remain available. Client timeouts leave the download running. Press
+`D` in ymtui to cancel it. A concurrent download returns `Busy`.
+
 ## Downloads
 
 Downloads are saved by default to `$HOME/Music`, which is also the default

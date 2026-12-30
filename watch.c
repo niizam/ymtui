@@ -289,7 +289,9 @@ void watch_free(Watch *w) {
   *w = (Watch){0};
 }
 
-void watch_load(const char *id, Watch *out, bool full) {
+enum { QUEUE_JOB, LYRICS_JOB, PREVIEW_JOB };
+static void load_parts(const char *id, Watch *out, bool radio, bool lyrics,
+                       bool related) {
   watch_free(out);
   snprintf(out->id, sizeof out->id, "%s", id);
   CURL *curl = curl_easy_init();
@@ -336,7 +338,7 @@ void watch_load(const char *id, Watch *out, bool full) {
                     sizeof lyrics_id, related_id, sizeof related_id);
   free(data);
 
-  if (full && *playlist && !*out->error) {
+  if (radio && *playlist && !*out->error) {
     char *list = quoted_pair("playlistId", playlist);
     char *extra = *params ? quoted_pair("params", params) : strdup("");
     char *qc = quoted_pair("queueContextParams", context);
@@ -370,7 +372,7 @@ void watch_load(const char *id, Watch *out, bool full) {
   }
   // Lyrics and recommendations are optional; keep the queue on failure.
   char ignored[160];
-  if (*lyrics_id) {
+  if (lyrics && *lyrics_id) {
     payload = quoted_pair("browseId", lyrics_id);
     if (payload) {
       memmove(payload, payload + 1, strlen(payload));
@@ -385,32 +387,36 @@ void watch_load(const char *id, Watch *out, bool full) {
       }
     }
   }
-  if (full && *related_id) {
+  if (related && *related_id) {
     payload = quoted_pair("browseId", related_id);
     if (payload) {
       memmove(payload, payload + 1, strlen(payload));
       size_t n = strlen(payload);
       payload[n] = '}';
       payload[n + 1] = 0;
-      data = innertube(curl, "browse", payload, ignored);
+      data = innertube(curl, "browse", payload, radio ? ignored : out->error);
       free(payload);
       if (data) {
         parse_related(&out->recommended, data);
         free(data);
       }
-    }
+    } else if (!radio)
+      strcpy(out->error, "Out of memory");
   }
 done:
   curl_easy_cleanup(curl);
   curl_slist_free_all(headers);
 }
 
-enum { QUEUE_JOB, LYRICS_JOB };
+void watch_load(const char *id, Watch *out, bool full) {
+  load_parts(id, out, full, true, full);
+}
+
 static struct {
   pid_t pid;
   int fd;
   FILE *file;
-} jobs[2] = {{.fd = -1}, {.fd = -1}};
+} jobs[PREVIEW_JOB + PREVIEW_COUNT];
 
 static void cancel_job(int which) {
   if (jobs[which].pid > 0) {
@@ -468,12 +474,15 @@ static bool start_job(int which, const char *id) {
   if (!pid) {
     signal(SIGTERM, SIG_DFL);
     Watch w = {0};
-    watch_load(id, &w, which == QUEUE_JOB);
+    load_parts(id, &w, which == QUEUE_JOB || which == PREVIEW_JOB + RADIO,
+               which == LYRICS_JOB,
+               which == QUEUE_JOB || which == PREVIEW_JOB + RELATED);
     size_t n = w.lyrics ? strlen(w.lyrics) : 0;
     int fd = fileno(file);
     bool ok = write_all(fd, &w, offsetof(Watch, lyrics)) &&
               write_all(fd, &n, sizeof n) && write_all(fd, w.lyrics, n) &&
-              write_all(fd, w.source, sizeof w.source);
+              write_all(fd, w.source, sizeof w.source) &&
+              write_all(fd, w.error, sizeof w.error);
     _exit(ok ? 0 : 1);
   }
   jobs[which].pid = pid;
@@ -506,7 +515,8 @@ static bool poll_job(int which, Watch *out) {
     ok = out->lyrics && read_all(fd, out->lyrics, n);
   }
   if (ok)
-    ok = read_all(fd, out->source, sizeof out->source);
+    ok = read_all(fd, out->source, sizeof out->source) &&
+         read_all(fd, out->error, sizeof out->error);
   fclose(jobs[which].file);
   jobs[which].pid = 0;
   jobs[which].fd = -1;
@@ -520,3 +530,14 @@ static bool poll_job(int which, Watch *out) {
 }
 bool watch_poll(Watch *out) { return poll_job(QUEUE_JOB, out); }
 bool lyrics_poll(Watch *out) { return poll_job(LYRICS_JOB, out); }
+
+bool preview_start(enum Preview kind, const char *id) {
+  return start_job(PREVIEW_JOB + kind, id);
+}
+bool preview_poll(enum Preview kind, Watch *out) {
+  return poll_job(PREVIEW_JOB + kind, out);
+}
+void preview_cancel(void) {
+  for (int i = 0; i < PREVIEW_COUNT; i++)
+    cancel_job(PREVIEW_JOB + i);
+}

@@ -13,9 +13,18 @@ enum QueueAction {
   PLAY_AT,
   REMOVE_AT,
   MOVE_ENTRY,
+  SAVE_ID,
+  UNSAVE_ID,
+  PLAY_SAVED,
+  PLAY_LOCAL,
+  START_AUTOPLAY,
   CLEAR_QUEUE
 };
-void queue_bus_init(const Queue *, const Order *);
+void queue_bus_init(const Queue *, const Order *, const Results *saved);
+void queue_bus_close(void);
+void queue_bus_download_done(const char *error);
+void queue_bus_saved_changed(void);
+const char *queue_download(const Track *, const char *dir, const char *name);
 bool queue_bus_call(Call *);
 void queue_bus_poll(void);
 void queue_bus_changed(void);

@@ -5,7 +5,7 @@
 #include <stdbool.h>
 
 void playback_restore(const Track *track, int ms, int total);
-bool playback_start(const Track *track, int ms);
+bool playback_start(const Track *track, int ms, bool local_only);
 bool audio_run(int file, int fd, int volume, bool validate_only);
 typedef struct {
   int ms, total, volume;
@@ -26,6 +26,9 @@ const Track *playback_current(void);
 void playback_stop(void);
 bool playback_active(void);
 /* Reads worker updates. Returns true when the screen should be redrawn. */
-bool playback_poll(char *message, size_t size, bool *finished);
+enum SaveStatus { SAVE_NONE, SAVE_OK, SAVE_FAILED };
+const char *download_path(void);
+bool playback_poll(char *message, size_t size, bool *finished,
+                   enum SaveStatus *saved);
 
 #endif

@@ -11,7 +11,7 @@ all: ymtui
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c $<
 
 main.o engine.o playback.o mpris.o test.o audio.o: engine.h
-main.o playback.o audio.o mpris.o: playback.h
+main.o playback.o audio.o mpris.o queue_bus.o: playback.h
 main.o watch.o test.o state.o order.o mpris.o: watch.h engine.h
 main.o playback.o state.o test.o: state.h
 state.o: json.h

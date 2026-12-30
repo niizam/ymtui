@@ -139,15 +139,18 @@ static List view(void) {
   Results *r = views.current == LOCAL ? &downloads : views.current == SAVED ? &saved : &songs;
   return (List){r->tracks, r->count};
 }
+static void refresh_local(void) {
+  playback_library(&downloads);
+  if (pos[LOCAL] >= downloads.count)
+    pos[LOCAL] = downloads.count ? downloads.count - 1 : 0;
+}
 static void toggle_local(void) {
   if (views.current == LOCAL) {
     views.current = SONGS;
     return;
   }
   views.current = LOCAL;
-  playback_library(&downloads);
-  if (pos[LOCAL] >= downloads.count)
-    pos[LOCAL] = downloads.count ? downloads.count - 1 : 0;
+  refresh_local();
 }
 static size_t index_saved(const Track *t) {
   for (size_t i = 0; i < saved.count; i++)
@@ -579,7 +582,7 @@ static void checkpoint(bool force) {
   if (!session_store(&session))
     strcpy(notice, "Cannot write ~/.cache/ytm/state");
 }
-static void open_song(const Track *t, int ms) {
+static void open_song(const Track *t, int ms, bool local_only) {
   waiting = false;
   order_play(&order, t);
   if (strcmp(lyrics_id, t->id)) {
@@ -591,7 +594,7 @@ static void open_song(const Track *t, int ms) {
     pos[LYRICS] = 0;
   }
   mpris_stop();
-  if (playback_start(t, ms)) {
+  if (playback_start(t, ms, local_only)) {
     strcpy(notice, "Looking for audio...");
   } else
     strcpy(notice, "Cannot start audio worker");
@@ -656,7 +659,7 @@ static void play_entry(size_t i) {
   if (i >= queue.count)
     return;
   pos[QUEUE] = i;
-  open_song(&queue.tracks[i], 0);
+  open_song(&queue.tracks[i], 0, false);
 }
 static bool move_entry(size_t from, size_t to) {
   if (from == to)
@@ -691,10 +694,67 @@ static Track resolve_track(Track t, size_t index) {
   strcpy(t.duration, "--:--");
   return t;
 }
+static const char *set_saved(Track t, bool keep) {
+  size_t j = index_saved(&t);
+  bool exists = j < saved.count;
+  // Upgrade an ID-only entry once a search or playback resolves its title.
+  bool enrich = exists && !strcmp(saved.tracks[j].title, t.id) &&
+                *t.title && strcmp(t.title, t.id);
+  if (keep == exists && !(keep && enrich))
+    return NULL;
+  if (keep && !exists && saved.count == LIMIT) {
+    strcpy(notice, "Saved list full");
+    return QUEUE_INTERFACE ".Error.Full";
+  }
+  Results updated = saved;
+  if (keep) {
+    updated.tracks[j] = t;
+    if (!exists)
+      updated.count++;
+  } else {
+    updated.count--;
+    memmove(updated.tracks + j, updated.tracks + j + 1,
+            (updated.count - j) * sizeof t);
+  }
+  if (!state_store(NULL, &updated)) {
+    strcpy(notice, "Cannot write ~/.cache/ytm/saved");
+    return QUEUE_INTERFACE ".Error.Storage";
+  }
+  saved = updated;
+  if (pos[SAVED] && pos[SAVED] >= saved.count)
+    pos[SAVED]--;
+  if (!keep || !exists)
+    strcpy(notice, keep ? "Saved" : "Removed from saved");
+  queue_bus_saved_changed();
+  return NULL;
+}
+const char *queue_download(const Track *t, const char *dir, const char *name) {
+  if (download_active())
+    return QUEUE_INTERFACE ".Error.Busy";
+  Track choice_track = resolve_track(*t, queue_find(&queue, t->id));
+  if (!download_start(&choice_track, dir, name, notice, sizeof notice))
+    return QUEUE_INTERFACE ".Error.DownloadFailed";
+  return NULL;
+}
+static void load_watch(const Track *t);
 const char *queue_command(enum QueueAction action, const Track *t, size_t from,
                           size_t to) {
   const char *storage = QUEUE_INTERFACE ".Error.Storage";
   switch (action) {
+  case SAVE_ID:
+  case UNSAVE_ID:
+    return set_saved(resolve_track(*t, queue_find(&queue, t->id)),
+                     action == SAVE_ID);
+  case START_AUTOPLAY:
+  case PLAY_LOCAL:
+  case PLAY_SAVED: {
+    Track seed = action == START_AUTOPLAY
+                     ? resolve_track(*t, queue_find(&queue, t->id))
+                     : *t;
+    load_watch(&seed);
+    open_song(&seed, 0, action == PLAY_LOCAL);
+    return playback_active() ? NULL : QUEUE_INTERFACE ".Error.Playback";
+  }
   case CLEAR_QUEUE:
     return clear_queue() ? NULL : storage;
   case MOVE_ENTRY:
@@ -747,7 +807,7 @@ static void play_selection(void) {
     return;
   Track t = view().tracks[pos[views.current]];
   load_watch(&t);
-  open_song(&t, 0);
+  open_song(&t, 0, views.current == LOCAL);
 }
 static void previous(void) {
   size_t i = order_previous(&queue, &order, true);
@@ -783,9 +843,9 @@ static void set_paused(bool pause) {
   } else if (!pause) {
     if (playback_current()) {
       Track t = *playback_current();
-      open_song(&t, player.ms);
+      open_song(&t, player.ms, false);
     } else if (*session.track.id) {
-      open_song(&session.track, session.ms);
+      open_song(&session.track, session.ms, false);
     } else if (queue.count)
       advance();
   }
@@ -1053,6 +1113,7 @@ static void input(int c) {
   case 'D':
     if (download_active()) {
       download_cancel();
+      queue_bus_download_done(QUEUE_INTERFACE ".Error.Cancelled");
       strcpy(notice, "Download cancelled");
     }
     break;
@@ -1124,22 +1185,8 @@ static void input(int c) {
   case 's':
     if (!v.count)
       break;
-    Track *t = &v.tracks[*i];
-    size_t j = index_saved(t);
-    if (j < saved.count) {
-      saved.count--;
-      memmove(saved.tracks + j, saved.tracks + j + 1,
-              (saved.count - j) * sizeof *t);
-      if (pos[SAVED] && pos[SAVED] >= saved.count)
-        pos[SAVED]--;
-      strcpy(notice, "Removed from saved");
-    } else if (saved.count < LIMIT) {
-      saved.tracks[saved.count++] = *t;
-      strcpy(notice, "Saved");
-    } else
-      strcpy(notice, "Saved list full");
-    if (!state_store(NULL, &saved))
-      strcpy(notice, "Cannot write ~/.cache/ytm/saved");
+    Track t = v.tracks[*i];
+    set_saved(t, index_saved(&t) == saved.count);
   }
 }
 static int interactive(void) {
@@ -1167,7 +1214,7 @@ static int interactive(void) {
   player.volume = session.volume;
   order.shuffle = session.shuffle;
   order.repeat = session.repeat;
-  queue_bus_init(&queue, &order);
+  queue_bus_init(&queue, &order, &saved);
   mpris_init(&order, advance, previous, set_paused, stop_track);
   if (!songs.count && *session.track.id) {
     size_t i = queue_find(&queue, session.track.id);
@@ -1179,7 +1226,7 @@ static int interactive(void) {
   }
   if (songs.count) {
     load_watch(&songs.tracks[0]);
-    open_song(&songs.tracks[0], 0);
+    open_song(&songs.tracks[0], 0, false);
   } else if (start_local)
     toggle_local();
   else if (*query)
@@ -1198,10 +1245,19 @@ static int interactive(void) {
       dirty = true;
     }
     bool finished = false;
-    if (playback_poll(notice, sizeof notice, &finished)) {
+    enum SaveStatus status;
+    if (playback_poll(notice, sizeof notice, &finished, &status)) {
+      if (status != SAVE_NONE) {
+        queue_bus_download_done(
+            status == SAVE_OK ? NULL : QUEUE_INTERFACE ".Error.DownloadFailed");
+        if (status == SAVE_OK)
+          refresh_local();
+      }
       const Track *now = playback_current();
       if (now) {
         mpris_set_track(now);
+        if (index_saved(now) < saved.count)
+          set_saved(*now, true);
         // Cache hits skip the player request that resolves --video metadata.
         size_t i = queue_find(&queue, now->id);
         if (i < queue.count && memcmp(&queue.tracks[i], now, sizeof *now)) {

@@ -20,8 +20,13 @@ typedef struct {
 
 /* Loads the watch page queue, recommendations and lyrics synchronously. */
 void watch_load(const char *id, Watch *out, bool full);
+/* Independent read-only requests for the bus, separate from playback. */
+enum Preview { RADIO, RELATED, PREVIEW_COUNT };
+bool preview_start(enum Preview kind, const char *id);
+bool preview_poll(enum Preview kind, Watch *out);
+void preview_cancel(void);
 void watch_free(Watch *w);
-/* Runs watch_load in a child process. A new request replaces the old one. */
+/* Loads the queue in a child process. A new request replaces the old one. */
 bool watch_start(const char *id);
 void watch_cancel(void);
 bool watch_pending(void);

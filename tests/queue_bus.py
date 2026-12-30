@@ -38,6 +38,54 @@ def drain(master):
         pass  # Last slave closed.
 
 
+def check_library(home, proxy):
+    # A minimal WebM track and one silent Opus packet, for offline copy tests.
+    audio = (bytes.fromhex("ae a1 d7 81 01 86 86") + b"A_OPUS" +
+             bytes.fromhex("63 a2 93") + b"OpusHead" +
+             bytes.fromhex("01 02 00 00 80 bb 00 00 00 00 00 a3 87 81 00 00 80 f8 ff fe"))
+    source = home / "Artist - Local title [ddddddddddd].webm"
+    source.write_bytes(audio)
+    assert "Local title" in call("ListLocal")
+    rejected("OutOfRange", "PlayLocal", "u", "1")
+    rejected("OutOfRange", "PlaySaved", "u", "0")
+    rejected("InvalidArgs", "Save", "s", "short")
+    send("Save", "string:ddddddddddd")
+    call("Save", "s", "ddddddddddd")
+    assert "Local title" in send("ListSaved")
+    assert call("ListSaved").count("ddddddddddd") == 1
+    saved = home / ".cache" / "ytm" / "saved"
+    assert json.loads(saved.read_text())["artists"] == "Artist"
+    call("Unsave", "s", "ddddddddddd")
+    send("Unsave", "string:ddddddddddd")
+    assert not saved.read_text() and call("ListSaved").strip() == "a(usssssb) 0"
+
+    dest = home / "new dir"
+    path = dest / "test copy.webm"
+    assert str(path) in call("Download", "sss", "ddddddddddd", str(dest), "test copy")
+    assert path.read_bytes() == audio
+    rejected("DownloadFailed", "Download", "sss", "ddddddddddd", str(dest), path.name)
+    rejected("InvalidArgs", "Download", "sss", "ddddddddddd", str(dest), "../x")
+    cache = saved.parent / "cache"
+    cache.mkdir(exist_ok=True)
+    source.rename(cache / "ddddddddddd.webm")
+    send("Download", "string:ddddddddddd", "string:" + str(dest), "string:cached.webm")
+    assert (dest / "cached.webm").read_bytes() == audio
+    (cache / "ddddddddddd.webm").write_bytes(b"incomplete")
+    rejected("DownloadFailed", "Download", "sss", "ddddddddddd", str(dest), "broken")
+    assert not (dest / "broken.webm").exists()
+
+    for method in ("Autoplay", "Recommendations"):
+        rejected("InvalidArgs", method, "s", "bad")
+        with subprocess.Popen([*BUS, method, "s", "ddddddddddd"],
+                              stderr=subprocess.PIPE) as pending:
+            conn, _ = proxy.accept()
+            with conn:
+                rejected("Busy", method, "s", "ddddddddddd")
+                assert "bbbbbbbbbbb" in call("ListQueue")
+            _, error = pending.communicate(timeout=5)
+            assert pending.returncode and b"LookupFailed" in error
+
+
 def check(proxy):
     for _ in range(50):
         try:
@@ -98,6 +146,7 @@ with tempfile.TemporaryDirectory() as home, socket.socket() as proxy:
                               stdout=slave, stderr=slave) as app:
             try:
                 check(proxy)
+                check_library(Path(home), proxy)
             finally:
                 app.terminate()
                 try:

@@ -472,7 +472,7 @@ bool download_defaults(const Track *t, char *folder, size_t dirsize, char *name,
          snprintf(name, namesize, "%s [%s].webm", stem, t->id) < (int)namesize;
 }
 
-static bool launch(Job *job, const Track *t, FILE *file) {
+static bool launch(Job *job, const Track *t, FILE *file, bool local_only) {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair))
     return false;
@@ -494,7 +494,7 @@ static bool launch(Job *job, const Track *t, FILE *file) {
     char path[PATH_MAX];
     bool save = job == &download;
     char cached[PATH_MAX];
-    bool persistent = cache_path(cached, t->id);
+    bool persistent = !local_only && cache_path(cached, t->id);
     int source =
         persistent ? open(cached, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : -1;
     if (source >= 0) {
@@ -506,6 +506,10 @@ static bool launch(Job *job, const Track *t, FILE *file) {
     }
     if (source < 0 && scan(NULL, t->id, path))
       source = open(path, O_RDONLY | O_NOFOLLOW);
+    if (local_only && source < 0) {
+      dprintf(fd, "ERROR Local song unavailable\n");
+      _exit(1);
+    }
     if (!save && source >= 0)
       _exit(audio_run(source, fd, player.volume, false) ? 0 : 1);
     if (!file)
@@ -556,12 +560,12 @@ void playback_restore(const Track *t, int ms, int total) {
   player.paused = true;
   playing = true;
 }
-bool playback_start(const Track *t, int ms) {
+bool playback_start(const Track *t, int ms, bool local_only) {
   playback_stop();
   player.ms = ms;
   char path[PATH_MAX];
   FILE *stage = NULL;
-  if (cache_path(path, t->id) && access(path, R_OK) &&
+  if (!local_only && cache_path(path, t->id) && access(path, R_OK) &&
       snprintf(partial, sizeof partial, "%s.XXXXXX", path) < PATH_MAX) {
     int fd = mkstemp(partial);
     if (fd >= 0 && !(stage = fdopen(fd, "w+b"))) {
@@ -571,7 +575,7 @@ bool playback_start(const Track *t, int ms) {
   }
   if (!stage)
     *partial = 0;
-  bool started = launch(&audio, t, stage);
+  bool started = launch(&audio, t, stage, local_only);
   if (stage)
     fclose(stage);
   if (!started) {
@@ -590,6 +594,7 @@ void playback_stop(void) {
   player = (Player){.volume = player.volume};
 }
 bool playback_active(void) { return audio.pid > 0; }
+const char *download_path(void) { return destination; }
 bool download_active(void) { return download.pid > 0; }
 void download_cancel(void) {
   cancel(&download);
@@ -659,7 +664,7 @@ bool download_start(const Track *t, const char *dir, const char *name,
     close(file);
     goto fail;
   }
-  bool ok = launch(&download, t, out);
+  bool ok = launch(&download, t, out, false);
   fclose(out);
   if (!ok)
     goto fail;
@@ -695,7 +700,8 @@ void playback_volume(int volume) {
   if (!audio.pid || control('V', volume))
     player.volume = volume;
 }
-static bool poll_job(Job *job, char *message, size_t size, bool *finished) {
+static bool poll_job(Job *job, char *message, size_t size, bool *finished,
+                     enum SaveStatus *saved) {
   if (!job->pid)
     return false;
   bool save = job == &download, changed = false;
@@ -740,10 +746,11 @@ static bool poll_job(Job *job, char *message, size_t size, bool *finished) {
     close(job->fd);
     *job = (Job){0};
     if (save) {
-      if (ok && link(temporary, destination)) {
+      if (ok && !reported && link(temporary, destination)) {
         snprintf(message, size, "Cannot save file - %s", strerror(errno));
         reported = true;
       }
+      *saved = ok && !reported ? SAVE_OK : SAVE_FAILED;
       download_cancel();
     } else {
       *finished = ok && !reported;
@@ -757,8 +764,10 @@ static bool poll_job(Job *job, char *message, size_t size, bool *finished) {
   }
   return changed;
 }
-bool playback_poll(char *message, size_t size, bool *finished) {
+bool playback_poll(char *message, size_t size, bool *finished,
+                   enum SaveStatus *saved) {
   *finished = false;
-  bool changed = poll_job(&audio, message, size, finished);
-  return poll_job(&download, message, size, finished) || changed;
+  *saved = SAVE_NONE;
+  bool changed = poll_job(&audio, message, size, finished, saved);
+  return poll_job(&download, message, size, finished, saved) || changed;
 }
