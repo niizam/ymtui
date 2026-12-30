@@ -1,3 +1,6 @@
+#define _POSIX_C_SOURCE 200809L
+#include "state.h"
+#include <unistd.h>
 #include "engine.h"
 #include "views.h"
 #include "watch.h"
@@ -144,92 +147,87 @@ static Track track(const char *id) {
 static void add_list(WatchList *list, const char *id) {
   list->tracks[list->count++] = track(id);
 }
-static void take(Queue *q) {
-  q->count--;
-  if (q->picks)
-    q->picks--;
-  if (q->queued)
-    q->queued--;
-  memmove(q->tracks, q->tracks + 1, q->count * sizeof(Track));
-}
 static void queue_tests(void) {
+  static Queue q;
+  static Results saved;
   WatchList radio = {0}, related = {0};
+  Track seed = track("seed0000000");
+  queue_insert(&q, 0, seed, '*');
+  queue_insert(&q, 1, track("ppppppppppp"), '+');
   add_list(&radio, "aaaaaaaaaaa");
   add_list(&radio, "bbbbbbbbbbb");
-  add_list(&radio, "ccccccccccc");
-  add_list(&radio, "seed0000000");
+  add_list(&radio, seed.id);
   add_list(&related, "bbbbbbbbbbb");
-  add_list(&related, "ddddddddddd");
-  add_list(&related, "seed0000000");
-  add_list(&related, "eeeeeeeeeee");
-  char played[PLAYED_LIMIT][12];
-  size_t n = 0;
-  strcpy(played[n++], "seed0000000");
-  Queue q = {0};
-  bool phase = false;
-  Track next;
-
-  // Still loading and nothing queued: wait.
-  assert(queue_next(&q, true, false, true, &phase, &related, played, n,
-                    &next) == QUEUE_WAIT);
-  queue_append(&q, &radio, false, "seed0000000", played, n);
-  assert(q.count == 3 && q.queued == 3); // seed excluded
-  const char *order[] = {"aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"};
-  for (int i = 0; i < 3; i++) {
-    assert(queue_next(&q, false, false, true, &phase, &related, played, n,
-                      &next) == QUEUE_PLAY);
-    assert(!strcmp(next.id, order[i]));
-    strcpy(played[n++], next.id);
-    take(&q);
+  add_list(&related, "ccccccccccc");
+  add_list(&related, seed.id);
+  queue_append(&q, &radio, '*');
+  queue_append(&q, &related, '~');
+  assert(q.count == 5 && q.kind[4] == '~');
+  Order o = {0};
+  for (size_t i = 0; i < q.count; i++) {
+    assert(order_next(&q, &o, false, true) == i);
+    order_play(&o, &q.tracks[i]);
   }
-  assert(!phase);
-  // Queue exhausted: recommendations, skipping played b and the seed.
-  assert(queue_next(&q, false, false, true, &phase, &related, played, n,
-                    &next) == QUEUE_PLAY);
-  assert(phase && q.count == 2);
-  assert(!strcmp(next.id, "ddddddddddd") &&
-         !strcmp(q.tracks[1].id, "eeeeeeeeeee"));
-  strcpy(played[n++], next.id);
-  take(&q);
-  assert(queue_next(&q, false, false, true, &phase, &related, played, n,
-                    &next) == QUEUE_PLAY);
-  assert(!strcmp(next.id, "eeeeeeeeeee"));
-  take(&q);
-  // Recommendations exhausted: stop, and stay stopped.
-  assert(queue_next(&q, false, false, true, &phase, &related, played, n,
-                    &next) == QUEUE_STOP);
-  assert(queue_next(&q, false, false, true, &phase, &related, played, n,
-                    &next) == QUEUE_STOP);
-
-  // An explicit pick plays before the radio queue, and recommendations wait
-  // until both are used up.
-  q = (Queue){0};
-  phase = false;
-  q.tracks[q.count++] = track("ppppppppppp");
-  q.picks = q.queued = 1;
-  queue_append(&q, &radio, false, "seed0000000", played, 0);
-  assert(q.count == 4 && q.queued == 4);
-  const char *order2[] = {"ppppppppppp", "aaaaaaaaaaa", "bbbbbbbbbbb",
-                          "ccccccccccc"};
-  for (int i = 0; i < 4; i++) {
-    assert(queue_next(&q, false, false, true, &phase, &related, played, 0,
-                      &next) == QUEUE_PLAY);
-    assert(!strcmp(next.id, order2[i]));
-    assert(!phase);
-    take(&q);
+  assert(order_next(&q, &o, false, true) == q.count);
+  assert(order_next(&q, &o, true, true) == 0);
+  queue_move(&q, 4, 1);
+  assert(q.kind[1] == '~' && q.kind[2] == '+' &&
+         queue_find(&q, o.current) == 1);
+  assert(order_next(&q, &o, false, true) == 2);
+  assert(order_previous(&q, &o, true) == 4);
+  order_play(&o, &q.tracks[4]);
+  assert(order_next(&q, &o, false, true) == 1);
+  queue_remove(&q, 4);
+  assert(q.count == 4);
+  o = (Order){.shuffle = true};
+  bool seen[QUEUE_LIMIT] = {0};
+  size_t last = 0, previous = 0;
+  for (size_t i = 0; i < q.count; i++) {
+    size_t j = order_next(&q, &o, false, true);
+    assert(j < q.count && !seen[j]);
+    seen[j] = true;
+    previous = last;
+    last = j;
+    order_play(&o, &q.tracks[j]);
   }
-  assert(queue_next(&q, false, false, true, &phase, &related, played, 0,
-                    &next) == QUEUE_PLAY);
-  assert(phase && !strcmp(next.id, "bbbbbbbbbbb"));
+  assert(order_next(&q, &o, false, true) == q.count);
+  assert(order_next(&q, &o, true, true) != last);
+  assert(order_previous(&q, &o, true) == previous);
 
-  // A failed watch request stops instead of waiting or recommending.
-  q = (Queue){0};
-  phase = false;
-  assert(queue_next(&q, false, true, true, &phase, &related, played, 0,
-                    &next) == QUEUE_STOP);
-  // Without a started track nothing is recommended.
-  assert(queue_next(&q, false, false, false, &phase, &related, played, 0,
-                    &next) == QUEUE_STOP);
+  char dir[] = "/tmp/ymtui-test-XXXXXX";
+  assert(mkdtemp(dir));
+  const char *home = getenv("HOME");
+  char *old = home ? strdup(home) : NULL;
+  assert(!setenv("HOME", dir, 1));
+  strcpy(seed.title, "雪 \"Title\"");
+  strcpy(seed.thumbnail, "https://example.com/art");
+  saved.tracks[saved.count++] = seed;
+  assert(state_store(&q, NULL) && state_store(NULL, &saved));
+  q.count = saved.count = 0;
+  assert(state_load(&q, &saved));
+  assert(q.count == 4 && q.kind[1] == '~' &&
+         !strcmp(q.tracks[1].id, "ccccccccccc"));
+  assert(saved.count == 1 && !strcmp(saved.tracks[0].title, seed.title) &&
+         !strcmp(saved.tracks[0].thumbnail, seed.thumbnail));
+  q.count = 0;
+  assert(state_store(&q, NULL) && state_load(&q, &saved) && !q.count &&
+         saved.count == 1);
+  char path[PATH_MAX];
+  assert(!cache_path(path, "../invalid!"));
+  assert(cache_path(path, seed.id) &&
+         strstr(path, "/.cache/ytm/cache/seed0000000.webm"));
+  const char *files[] = {"/.cache/ytm/queue", "/.cache/ytm/saved",
+                         "/.cache/ytm/cache", "/.cache/ytm",
+                         "/.cache",           ""};
+  for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+    snprintf(path, sizeof path, "%s%s", dir, files[i]);
+    assert(!remove(path));
+  }
+  if (old)
+    setenv("HOME", old, 1);
+  else
+    unsetenv("HOME");
+  free(old);
 }
 
 static void view_tests(void) {
@@ -295,7 +293,6 @@ static void view_tests(void) {
     assert(v.current == other);
   }
 }
-
 
 static int roman_requests;
 static bool roman_expect_sample;

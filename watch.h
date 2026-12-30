@@ -34,20 +34,26 @@ void lyrics_cancel(void);
 bool lyrics_poll(Watch *out);
 
 #define QUEUE_LIMIT (LIMIT + 2 * WATCH_QUEUE_LIMIT)
-#define PLAYED_LIMIT QUEUE_LIMIT
-// Explicit picks, then the web client's Up next queue, then recommendations.
+enum Repeat { REPEAT_OFF, REPEAT_ONE, REPEAT_ALL };
 typedef struct {
   Track tracks[QUEUE_LIMIT];
-  size_t count, picks, queued;
+  char kind[QUEUE_LIMIT]; // + explicit pick, * radio, ~ recommendation
+  size_t count;
 } Queue;
-typedef enum { QUEUE_PLAY, QUEUE_WAIT, QUEUE_STOP } QueueStep;
-void queue_append(Queue *q, const WatchList *list, bool recommended,
-                  const char *seed, const char played[][12], size_t played_count);
-/* Chooses what follows the current track: the next queue entry, waiting for
-   the Up next queue, recommendations once the queue is used up, or a stop. */
-QueueStep queue_next(Queue *q, bool pending, bool failed, bool seeded,
-                     bool *recommended_phase, const WatchList *recommended,
-                     const char played[][12], size_t played_count, Track *next);
+typedef struct {
+  char current[12], priority[12], history[QUEUE_LIMIT][12];
+  size_t used, cycle, gap;
+  bool shuffle;
+  enum Repeat repeat;
+} Order;
+size_t queue_find(const Queue *q, const char *id);
+void queue_remove(Queue *q, size_t i);
+void queue_insert(Queue *q, size_t i, Track t, char kind);
+void queue_move(Queue *q, size_t from, size_t to);
+void queue_append(Queue *q, const WatchList *list, char kind);
+void order_play(Order *o, const Track *t);
+size_t order_next(const Queue *q, const Order *o, bool wrap, bool choose);
+size_t order_previous(const Queue *q, Order *o, bool commit);
 
 void parse_watch_shell(Watch *w, const char *data, char *playlist, size_t psize,
                        char *params, size_t qsize, char *context, size_t csize,

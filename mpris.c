@@ -13,7 +13,8 @@
 static Track current;
 static Player last;
 static bool changed, ready;
-static bool has_next;
+static bool has_next, has_previous;
+static void (*previous_track)(void);
 static void (*next_track)(void);
 static void track_path(char path[80]) {
   snprintf(path, 80, PATH "/track/t%s", current.id);
@@ -82,6 +83,8 @@ static void value(Message *m, const char *name) {
     metadata(m);
   else if (!strcmp(name, "CanGoNext"))
     put32(m, has_next);
+  else if (!strcmp(name, "CanGoPrevious"))
+    put32(m, has_previous);
   else if (!strcmp(name, "Position"))
     put64(m, (uint64_t)player.ms * 1000);
   else if (!strcmp(name, "Volume")) {
@@ -135,7 +138,8 @@ static void introspect(Call *c) {
     strcat(xml, iface);
     strcat(xml, "'>");
     if (i)
-      strcat(xml, "<method name='Next'/><method name='Play'/><method "
+      strcat(xml, "<method name='Previous'/><method name='Next'/><method "
+                  "name='Play'/><method "
                   "name='Pause'/><method "
                   "name='PlayPause'/><method name='Stop'/>"
                   "<method name='Seek'><arg type='x'/></method><method "
@@ -249,6 +253,9 @@ static void dispatch(Call *c) {
   } else if (*c->sig || c->body.n) {
     bus_error(c, ERROR "InvalidArgs");
     return;
+  } else if (!strcmp(name, "Previous")) {
+    if (has_previous)
+      previous_track();
   } else if (!strcmp(name, "Next")) {
     if (has_next)
       next_track();
@@ -267,8 +274,9 @@ static void dispatch(Call *c) {
   }
   bus_reply(c, "", NULL);
 }
-void mpris_init(void (*next)(void)) {
+void mpris_init(void (*next)(void), void (*previous)(void)) {
   next_track = next;
+  previous_track = previous;
   bus_open();
 }
 void mpris_close(void) { bus_close(); }
@@ -285,8 +293,9 @@ void mpris_stop(void) {
     changed = true;
   }
 }
-bool mpris_poll(bool can_next) {
-  if (has_next != can_next) {
+bool mpris_poll(bool can_next, bool can_previous) {
+  if (has_next != can_next || has_previous != can_previous) {
+    has_previous = can_previous;
     has_next = can_next;
     changed = true;
   }

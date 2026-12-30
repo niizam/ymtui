@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "playback.h"
 #include "json.h"
+#include "state.h"
 #include <curl/curl.h>
 #include <dirent.h>
 #include <errno.h>
@@ -35,8 +36,7 @@ static const char *library_dir(void) {
   const char *base = getenv("YMTUI_LIBRARY");
   if (!base || !*base) {
     const char *home = getenv("HOME");
-    if (!home || snprintf(dir, sizeof dir, "%s/Music",
-                          home) >= (int)sizeof dir)
+    if (!home || snprintf(dir, sizeof dir, "%s/Music", home) >= (int)sizeof dir)
       return NULL;
     base = dir;
   }
@@ -447,7 +447,7 @@ typedef struct {
   bool failed;
 } Job;
 static Job audio, download;
-static FILE *cache;
+static char partial[PATH_MAX];
 static char temporary[PATH_MAX], destination[PATH_MAX];
 
 bool download_defaults(const Track *t, char *folder, size_t dirsize, char *name,
@@ -472,7 +472,7 @@ bool download_defaults(const Track *t, char *folder, size_t dirsize, char *name,
          snprintf(name, namesize, "%s [%s].webm", stem, t->id) < (int)namesize;
 }
 
-static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
+static bool launch(Job *job, const Track *t, FILE *file) {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair))
     return false;
@@ -493,21 +493,29 @@ static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
     int fd = pair[1];
     char path[PATH_MAX];
     bool save = job == &download;
-    int input = fileno(file);
-    bool local = scan(NULL, t->id, path);
-    int source = -1;
-    if (local) {
-      source = open(path, O_RDONLY | O_NOFOLLOW);
-      if (source < 0) {
-        dprintf(fd, "ERROR Cannot open local file\n");
-        _exit(1);
+    char cached[PATH_MAX];
+    bool persistent = cache_path(cached, t->id);
+    int source =
+        persistent ? open(cached, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : -1;
+    if (source >= 0) {
+      struct stat st;
+      if (fstat(source, &st) || !S_ISREG(st.st_mode) || !st.st_size) {
+        close(source);
+        source = -1;
       }
     }
-    if (!save && local)
-      input = source;
-    else if (reuse || local) {
-      if (!local)
-        source = fileno(cache);
+    if (source < 0 && scan(NULL, t->id, path))
+      source = open(path, O_RDONLY | O_NOFOLLOW);
+    if (!save && source >= 0)
+      _exit(audio_run(source, fd, player.volume, false) ? 0 : 1);
+    if (!file)
+      file = tmpfile();
+    if (!file) {
+      dprintf(fd, "ERROR Cannot create playback file\n");
+      _exit(1);
+    }
+    int input = fileno(file);
+    if (source >= 0) {
       char buffer[65536];
       off_t where = 0;
       ssize_t n;
@@ -520,6 +528,12 @@ static bool launch(Job *job, const Track *t, FILE *file, bool reuse) {
         _exit(1);
     } else if (!fetch(t, fd, file))
       _exit(1);
+    if (!save && *partial && persistent) {
+      if (!audio_run(input, fd, player.volume, true))
+        _exit(1);
+      if (rename(partial, cached))
+        dprintf(fd, "Could not retain audio cache\n");
+    }
     _exit(audio_run(input, fd, player.volume, save) ? 0 : 1);
   }
   close(pair[1]);
@@ -537,8 +551,22 @@ static void cancel(Job *job) {
 }
 bool playback_start(const Track *t) {
   playback_stop();
-  cache = tmpfile();
-  if (!cache || !launch(&audio, t, cache, false)) {
+  char path[PATH_MAX];
+  FILE *stage = NULL;
+  if (cache_path(path, t->id) && access(path, R_OK) &&
+      snprintf(partial, sizeof partial, "%s.XXXXXX", path) < PATH_MAX) {
+    int fd = mkstemp(partial);
+    if (fd >= 0 && !(stage = fdopen(fd, "w+b"))) {
+      close(fd);
+      unlink(partial);
+    }
+  }
+  if (!stage)
+    *partial = 0;
+  bool started = launch(&audio, t, stage);
+  if (stage)
+    fclose(stage);
+  if (!started) {
     playback_stop();
     return false;
   }
@@ -547,9 +575,9 @@ bool playback_start(const Track *t) {
 }
 void playback_stop(void) {
   cancel(&audio);
-  if (cache)
-    fclose(cache);
-  cache = NULL;
+  if (*partial)
+    unlink(partial);
+  *partial = 0;
   playing = false;
   player = (Player){.volume = player.volume};
 }
@@ -623,7 +651,7 @@ bool download_start(const Track *t, const char *dir, const char *name,
     close(file);
     goto fail;
   }
-  bool ok = launch(&download, t, out, playing && !strcmp(t->id, selected.id));
+  bool ok = launch(&download, t, out);
   fclose(out);
   if (!ok)
     goto fail;

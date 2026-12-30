@@ -1,8 +1,8 @@
 # ymtui
 
-Search and play YouTube Music from a POSIX terminal. Save songs across
-searches for the current session. Enter plays a matching file from your
-ytengine library first. Online playback requires YouTube Music to return
+Search and play YouTube Music from a POSIX terminal. Your queue and saved
+songs survive restarts. Enter checks the audio cache and local library
+before requesting audio online. Online playback requires YouTube Music to return
 a directly playable Opus/WebM stream. If it refuses, the status line shows
 the service's reason.
 
@@ -48,7 +48,7 @@ uses `DBUS_SESSION_BUS_ADDRESS` (filesystem or abstract Unix sockets),
 falling back to the user runtime directory when the address is unset.
 No systemd or D-Bus library is required. Without a session bus the
 terminal controls still work.
-Desktop players can pause, resume, skip to the next track, stop, seek
+Desktop players can pause, resume, skip forward or back, stop, seek
 and adjust the volume.
 Metadata includes the title, artist, album, duration and the largest
 available thumbnail URL in `mpris:artUrl`. Files without artwork use
@@ -79,8 +79,14 @@ ymtui also stores the video ID in the file's `user.ymtui.video_id`
 extended attribute when supported. Keep the default `[video_id]` suffix
 for recognition on filesystems that lack extended attributes.
 
-Saving runs independently of playback. Saving the playing track reuses
-the completed temporary download. Saving a local track copies it.
+Validated online playback downloads stay in
+`$HOME/.cache/ytm/cache/<video_id>.webm` after playback and across
+restarts. There is no automatic eviction. You can delete files in
+that directory to reclaim space.
+
+Saving runs independently of playback. The download dialog copies
+cached audio to the chosen destination. If there is no cached copy,
+ymtui looks for a matching local file before downloading.
 The final file appears only after
 the WebM index has been checked. Existing files are preserved. Quitting
 cancels any unfinished save. Opening Local refreshes the library.
@@ -88,15 +94,22 @@ cancels any unfinished save. Opening Local refreshes the library.
 ## Queue and automatic playback
 
 Press `p` to play the highlighted song next or `a` to append it to your
-picks. These keys leave the current track playing. Press `n` to skip to
-the first queued track, or start it if idle. Adding the same video again
-moves it to the new position. The queue holds up to 50 explicit picks.
+picks. Both leave playback running. The queue holds up to 50 explicit
+picks. Adding a duplicate moves it instead of creating a second copy.
 
-Press `Q` to see the upcoming order. Your picks (`+`) play first, followed
-by the Up next queue (`*`) and then recommendations (`~`). Enter plays one
-entry immediately and leaves the others in order. Press `r` to remove one
-or `C` to clear all upcoming tracks. Stopping playback keeps the queue
-until you quit.
+Press `Q` to see the queue. The current entry is marked `>`, explicit
+picks `+`, Up next songs `*` and recommendations `~`. Enter plays an entry.
+Use `J` and `K` to move the selection down or up, `r` to remove it and
+`C` to clear the queue. Playing a track leaves it in the list.
+
+Press `z` to shuffle without rearranging the list. Press `R` to cycle
+through repeat one, repeat all and off. Repeat one applies to natural
+track endings. Use `n` to skip or `b` to go back through playback history,
+including shuffled tracks. Desktop Next and Previous do the same.
+
+Changes to Queue and Saved are written immediately to
+`$HOME/.cache/ytm/queue` and `$HOME/.cache/ytm/saved`. Both lists reload
+without starting playback. History and playback modes are session-only.
 
 Starting a song from Songs, Saved or Local, or with `--video`, keeps your
 explicit picks and replaces the automatic part with the Up next queue that
@@ -110,9 +123,8 @@ and if a track ends before it arrives, playback continues once it does.
 
 When the picks and the Up next queue are used up, ymtui continues with the
 recommendations from the song's Related tab, the "You might also like"
-songs fetched with `/youtubei/v1/browse`. Songs already played since you
-started the song are skipped. When the recommendations are used up too,
-playback stops. `n` and MPRIS Next follow the same order. `C` in the Queue
+songs fetched with `/youtubei/v1/browse`. Duplicate entries are skipped.
+Playback stops at the end unless repeat is enabled. `n` and MPRIS Next follow the same order. `C` in the Queue
 tab also discards the pending Up next queue and recommendations.
 
 ## Lyrics
@@ -146,11 +158,15 @@ With no initial query, ymtui starts in the search field.
 | p | Play the highlighted song next |
 | a | Append to your picks |
 | n | Start the next queued track immediately |
+| b | Play the previous track |
+| z | Toggle shuffle |
+| R | Cycle repeat one, all and off |
 | Q | Toggle the Queue tab |
+| J, K | Move the highlighted queue entry down or up |
 | L | Toggle the Lyrics tab |
 | r or Delete | Remove the highlighted queue entry |
 | r (Lyrics) | Switch between original and romanized lyrics |
-| C | Clear upcoming tracks while viewing Queue |
+| C | Clear the queue while viewing Queue |
 | l | Switch between local downloads and search results |
 | Space | Pause or resume |
 | Left, Right or `<`, `>` | Seek back or forward 10 seconds |
@@ -203,10 +219,10 @@ standard error and return status 1.
   version, song filter or response structure may require updating `engine.c`
   or `playback.c`.
   Results use the first page (up to 50 songs) with English interface labels.
-- The saved list holds 50 tracks in memory and is cleared on exit.
+- The saved list holds up to 50 tracks.
 - libcurl's multi interface waits on network activity and keyboard input
   together. Submitting a new query cancels the previous request.
 - Pressing Enter again stops the current worker and starts the selected song.
 - `make check` runs offline parser tests against synthetic responses and
   trimmed sample responses in `tests/`, and checks the queue, recommendation
-  and stop order.
+  order, shuffle, previous and persistent storage.

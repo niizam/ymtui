@@ -12,7 +12,9 @@ all: ymtui
 
 main.o engine.o playback.o mpris.o test.o audio.o: engine.h
 main.o playback.o audio.o mpris.o: playback.h
-main.o watch.o: watch.h
+main.o watch.o test.o state.o order.o: watch.h engine.h
+main.o playback.o state.o test.o: state.h
+state.o: json.h
 main.o test.o: views.h
 watch.o roman.o: json.h
 main.o test.o roman.o: roman.h
@@ -22,13 +24,13 @@ engine.o playback.o json.o test.o: json.h
 json.o: vendor/hojson.h
 output.o audio.o: output.h vendor/miniaudio.h
 
-OBJECTS = main.o engine.o playback.o mpris.o audio.o output.o bus.o json.o watch.o roman.o
+OBJECTS = main.o engine.o playback.o mpris.o audio.o output.o bus.o json.o watch.o roman.o order.o state.o
 
 ymtui: $(OBJECTS)
 	$(CC) $(LDFLAGS) -o $@ $(OBJECTS) $(LDLIBS) -lopus -lm -ldl -pthread
 
-test_engine: test.o engine.o json.o watch.o roman.o
-	$(CC) $(LDFLAGS) -o $@ test.o engine.o json.o watch.o roman.o $(LDLIBS)
+test_engine: test.o engine.o json.o watch.o roman.o order.o state.o
+	$(CC) $(LDFLAGS) -o $@ test.o engine.o json.o watch.o roman.o order.o state.o $(LDLIBS)
 
 check: test_engine
 	./test_engine

@@ -4,6 +4,8 @@
 #include "playback.h"
 #include "views.h"
 #include "watch.h"
+#include "state.h"
+#include <time.h>
 #include "roman.h"
 #include <curl/curl.h>
 #include <errno.h>
@@ -33,7 +35,7 @@ static Views views;
 static size_t pos[5];
 // The watch queue request belongs to the track the user started last.
 static char watch_seed[12];
-static bool watch_failed, waiting, recommended_phase;
+static bool waiting;
 static Watch loaded, lyrics;
 static char lyrics_id[12];
 static bool lyrics_failed;
@@ -44,9 +46,7 @@ static struct RomanCache {
   char id[12];
   char *original, *text;
 } *roman_cache;
-// Songs played since the user last started a track, to avoid repeats.
-static char played[LIMIT + 2 * WATCH_QUEUE_LIMIT][12];
-static size_t played_count;
+static Order order;
 static bool editing, plain, start_local;
 static bool dialog;
 static Track choice;
@@ -320,12 +320,19 @@ static void draw(void) {
     printf(" %zu", queue.count);
   style(views.current == LYRICS ? BOLD : DIM);
   printf(" %cLyrics", views.current == LYRICS ? '>' : ' ');
+  if (cols >= 76) {
+    style(BOLD);
+    printf("  %s%s", order.shuffle ? "Shuffle " : "",
+           order.repeat == REPEAT_ONE   ? "Repeat 1"
+           : order.repeat == REPEAT_ALL ? "Repeat all"
+                                        : "");
+  }
   line(2);
   style(RED);
   printf("  / ");
   style(RESET);
   const char *s = editing        ? draft
-                  : views.current == QUEUE ? "Up next   + queued   * Up next   ~ recommended"
+                  : views.current == QUEUE ? "> current   + pick   * Up next   ~ recommended"
                   : views.current == LYRICS ? (romanized && roman_cached()
                                        ? "Romanized lyrics   r original"
                                        : "Lyrics of the current track")
@@ -393,9 +400,8 @@ static void draw(void) {
     Track *t = &v.tracks[k];
     if (k == cur)
       style(SELECT);
-    printf(" %c  ", views.current == QUEUE ? (k < queue.picks         ? '+'
-                                    : k < queue.queued ? '*'
-                                                       : '~')
+    printf(" %c  ", views.current == QUEUE
+                        ? (!strcmp(t->id, order.current) ? '>' : queue.kind[k])
                     : index_saved(t) < saved.count ? '*'
                                                    : ' ');
     field(t->title, title - 1);
@@ -469,7 +475,7 @@ static void draw(void) {
       : views.current == LYRICS
           ? "j/k scroll  PgUp/PgDn page  g/G top/bottom  r romanize  L or Tab back"
       : views.current == QUEUE
-          ? "Enter play  p first  r remove  Q back  n next  C clear  d download"
+          ? "Enter play  J/K move  p next  r remove  C clear  d download  Q back"
           : "p play next  a add  Q queue  n skip  d download  l local  s save  "
             "Tab saved",
       cols - 3);
@@ -480,7 +486,7 @@ static void draw(void) {
     field("Backspace delete   ^C quit", cols - 3);
   else {
     field(cols >= 66
-              ? "Space pause  <-/-> seek  +/- vol  x stop  / search  q quit"
+              ? "Space pause  b/n prev/next  z shuffle  R repeat  <> seek  +/- vol  x stop  / q"
               : "Space pause  <> seek  +/- vol  / find  q",
           cols - 3);
   }
@@ -544,8 +550,8 @@ static void search(void) {
   start_search(query, &songs);
 }
 static void open_song(const Track *t) {
-  if (played_count < sizeof played / sizeof *played)
-    strcpy(played[played_count++], t->id);
+  waiting = false;
+  order_play(&order, t);
   if (strcmp(lyrics_id, t->id)) {
     strcpy(lyrics_id, t->id);
     roman_cancel();
@@ -561,60 +567,85 @@ static void open_song(const Track *t) {
     strcpy(notice, "Cannot start audio worker");
 }
 
-static size_t queued_index(const Track *t) {
-  for (size_t i = 0; i < queue.count; i++)
-    if (!strcmp(queue.tracks[i].id, t->id))
-      return i;
-  return queue.count;
+static void store_queue(void) {
+  if (!state_store(&queue, NULL))
+    strcpy(notice, "Cannot write ~/.cache/ytm/queue");
 }
 static void remove_entry(size_t i) {
   if (i >= queue.count)
     return;
-  if (i < queue.picks)
-    queue.picks--;
-  if (i < queue.queued)
-    queue.queued--;
-  queue.count--;
-  memmove(queue.tracks + i, queue.tracks + i + 1,
-          (queue.count - i) * sizeof(Track));
-  if (pos[QUEUE] && (pos[QUEUE] > i || pos[QUEUE] >= queue.count))
+  if (!strcmp(order.current, queue.tracks[i].id))
+    order.gap = i;
+  else if (i < order.gap)
+    order.gap--;
+  if (!strcmp(order.priority, queue.tracks[i].id))
+    *order.priority = 0;
+  queue_remove(&queue, i);
+  if (pos[QUEUE] && pos[QUEUE] >= queue.count)
     pos[QUEUE]--;
+  store_queue();
 }
 static void enqueue_track(Track t, bool first) {
-  size_t old = queued_index(&t);
-  if (queue.picks == LIMIT && old >= queue.picks) {
+  size_t old = queue_find(&queue, t.id), picks = 0;
+  for (size_t j = 0; j < queue.count; j++)
+    if (queue.kind[j] == '+' && j != old)
+      picks++;
+  if (picks >= LIMIT || (old == queue.count && queue.count == QUEUE_LIMIT)) {
     strcpy(notice, "Queue full - remove a pick first");
     return;
   }
-  remove_entry(old);
-  size_t i = first ? 0 : queue.picks;
-  memmove(queue.tracks + i + 1, queue.tracks + i, (queue.count - i) * sizeof t);
-  queue.tracks[i] = t;
-  queue.picks++;
-  queue.queued++;
-  queue.count++;
+  if (!strcmp(order.current, t.id) && old < queue.count) {
+    queue.kind[old] = '+';
+    strcpy(notice, "Current song kept in queue");
+    store_queue();
+    return;
+  }
+  if (old < order.gap)
+    order.gap--;
+  queue_remove(&queue, old);
+  size_t cur = queue_find(&queue, order.current);
+  size_t i = cur < queue.count ? cur + 1 : order.gap;
+  if (first)
+    strcpy(order.priority, t.id);
+  else {
+    if (!strcmp(order.priority, t.id))
+      *order.priority = 0;
+    for (size_t j = i; j < queue.count; j++)
+      if (queue.kind[j] == '+')
+        i = j + 1;
+  }
+  queue_insert(&queue, i, t, '+');
   pos[QUEUE] = views.current == QUEUE ? i : 0;
   snprintf(notice, sizeof notice, "%s  %.210s",
            first ? "Playing next" : "Queued", t.title);
+  store_queue();
 }
 static void play_entry(size_t i) {
-  Track t = queue.tracks[i];
-  remove_entry(i);
-  open_song(&t);
+  if (i >= queue.count)
+    return;
+  pos[QUEUE] = i;
+  open_song(&queue.tracks[i]);
 }
-// Drop the automatic part and ask for the web client's queue of this track.
 static void load_watch(const Track *t) {
-  queue.count = queue.queued = queue.picks;
-  remove_entry(queued_index(t));
+  bool pick = false;
+  for (size_t i = queue.count; i > 0; i--) {
+    bool match = !strcmp(queue.tracks[i - 1].id, t->id);
+    if (match && queue.kind[i - 1] == '+')
+      pick = true;
+    if (match || queue.kind[i - 1] != '+')
+      queue_remove(&queue, i - 1);
+  }
+  queue_insert(&queue, 0, *t, pick ? '+' : '*');
+  order = (Order){.shuffle = order.shuffle, .repeat = order.repeat};
   strcpy(watch_seed, t->id);
-  watch_failed = waiting = recommended_phase = false;
-  played_count = 0;
+  waiting = false;
   pos[QUEUE] = 0;
-  if (!watch_start(t->id))
-    watch_failed = true;
+  store_queue();
+  watch_start(t->id);
 }
 static void play_selection(void) {
   if (views.current == QUEUE) {
+    *order.priority = 0;
     play_entry(pos[QUEUE]);
     return;
   }
@@ -624,29 +655,33 @@ static void play_selection(void) {
   load_watch(&t);
   open_song(&t);
 }
-// Shared by natural track ends, n and MPRIS Next.
+static void previous(void) {
+  size_t i = order_previous(&queue, &order, true);
+  if (i < queue.count)
+    play_entry(i);
+  else
+    strcpy(notice, "No previous song");
+}
 static void advance(void) {
-  Track next;
-  switch (queue_next(&queue, watch_pending(), watch_failed, *watch_seed != 0,
-                     &recommended_phase, &loaded.recommended, played,
-                     played_count, &next)) {
-  case QUEUE_WAIT:
+  size_t i = order_next(&queue, &order, false, true);
+  if (i == queue.count && watch_pending()) {
+    playback_stop();
+    mpris_stop();
     waiting = true;
     strcpy(notice, "Loading the Up next queue...");
-    break;
-  case QUEUE_PLAY:
-    waiting = false;
-    play_entry(0);
-    break;
-  case QUEUE_STOP:
-    waiting = false;
-    if (*watch_seed) {
-      mpris_stop();
-      strcpy(notice, recommended_phase ? "Playback finished - queue and "
-                                         "recommendations ended"
-                                       : "Playback finished");
-    }
+    return;
   }
+  waiting = false;
+  if (queue.count && i == queue.count && order.repeat == REPEAT_ALL) {
+    i = order_next(&queue, &order, true, true);
+    play_entry(i);
+    order.cycle = order.used;
+    return;
+  }
+  if (i < queue.count)
+    play_entry(i);
+  else
+    strcpy(notice, queue.count ? "End of queue" : "Queue empty");
 }
 static void toggle_queue(void) { views_queue(&views); }
 enum { UP = 256, DOWN, HOME, END, PGUP, PGDOWN, LEFT, RIGHT, DELETE_KEY };
@@ -852,13 +887,30 @@ static void input(int c) {
       enqueue_track(v.tracks[*i], c == 'p');
     break;
   case 'n':
-    if (queue.count || watch_pending() ||
-        (queue.queued == queue.count && !recommended_phase && *watch_seed &&
-         !watch_failed)) {
-      playback_stop();
-      advance();
-    } else
-      strcpy(notice, "Queue empty");
+    advance();
+    break;
+  case 'b':
+    previous();
+    break;
+  case 'z':
+    order.shuffle = !order.shuffle;
+    strcpy(notice, order.shuffle ? "Shuffle on" : "Shuffle off");
+    break;
+  case 'R':
+    order.repeat = (order.repeat + 1) % 3;
+    strcpy(notice, order.repeat == REPEAT_ONE   ? "Repeat one"
+                   : order.repeat == REPEAT_ALL ? "Repeat all"
+                                                : "Repeat off");
+    break;
+  case 'J':
+  case 'K':
+    if (views.current == QUEUE && (c == 'J' ? *i + 1 < queue.count : *i > 0)) {
+      size_t to = c == 'J' ? *i + 1 : *i - 1;
+      queue_move(&queue, *i, to);
+      *i = to;
+      *order.priority = 0;
+      store_queue();
+    }
     break;
   case 'r':
   case DELETE_KEY:
@@ -867,11 +919,13 @@ static void input(int c) {
     break;
   case 'C':
     if (views.current == QUEUE) {
-      queue.count = queue.picks = queue.queued = pos[QUEUE] = 0;
+      queue.count = pos[QUEUE] = 0;
+      order = (Order){.shuffle = order.shuffle, .repeat = order.repeat};
       watch_cancel();
       *watch_seed = 0;
       waiting = false;
       strcpy(notice, "Queue cleared");
+      store_queue();
     }
     break;
   case 'd':
@@ -980,9 +1034,11 @@ static void input(int c) {
       strcpy(notice, "Removed from saved");
     } else if (saved.count < LIMIT) {
       saved.tracks[saved.count++] = *t;
-      strcpy(notice, "Saved for this session");
+      strcpy(notice, "Saved");
     } else
       strcpy(notice, "Saved list full");
+    if (!state_store(NULL, &saved))
+      strcpy(notice, "Cannot write ~/.cache/ytm/saved");
   }
 }
 static int interactive(void) {
@@ -1001,12 +1057,14 @@ static int interactive(void) {
   if (enter())
     return 1;
   bool dirty = true;
-  mpris_init(advance);
+  srand((unsigned)time(NULL) ^ (unsigned)getpid());
+  if (!state_load(&queue, &saved))
+    strcpy(notice, "Could not restore all queue or saved entries");
+  mpris_init(advance, previous);
   if (songs.count) {
     load_watch(&songs.tracks[0]);
     open_song(&songs.tracks[0]);
-  }
-  else if (start_local)
+  } else if (start_local)
     toggle_local();
   else if (*query)
     search();
@@ -1023,23 +1081,36 @@ static int interactive(void) {
     }
     bool finished = false;
     if (playback_poll(notice, sizeof notice, &finished)) {
-      if (playback_current())
-        mpris_set_track(playback_current());
-      else if (!playback_active())
+      const Track *now = playback_current();
+      if (now) {
+        mpris_set_track(now);
+        // Cache hits skip the player request that resolves --video metadata.
+        size_t i = queue_find(&queue, now->id);
+        if (i < queue.count && memcmp(&queue.tracks[i], now, sizeof *now)) {
+          queue.tracks[i] = *now;
+          store_queue();
+        }
+      } else if (!playback_active())
         mpris_stop();
-      if (finished)
-        advance();
+      if (finished) {
+        size_t i = queue_find(&queue, order.current);
+        if (order.repeat == REPEAT_ONE && i < queue.count)
+          play_entry(i);
+        else
+          advance();
+      }
       dirty = true;
     }
     if (watch_poll(&loaded)) {
       if (strcmp(loaded.id, watch_seed))
         watch_free(&loaded);
       else {
-        watch_failed = *loaded.error != 0;
-        queue_append(&queue, &loaded.queue, false, watch_seed, NULL, 0);
+        queue_append(&queue, &loaded.queue, '*');
+        queue_append(&queue, &loaded.recommended, '~');
+        store_queue();
         if (waiting && !playback_active())
           advance();
-        else if (watch_failed)
+        else if (*loaded.error)
           snprintf(notice, sizeof notice, "Up next queue: %.200s",
                    loaded.error);
       }
@@ -1078,7 +1149,10 @@ static int interactive(void) {
       free(roman_text);
       dirty = true;
     }
-    if (mpris_poll(queue.count > 0 || watch_pending()))
+    if (mpris_poll(order_next(&queue, &order, order.repeat == REPEAT_ALL,
+                              false) < queue.count ||
+                       watch_pending(),
+                   order_previous(&queue, &order, false) < queue.count))
       dirty = true;
     if (dirty || resize) {
       resize = 0;
