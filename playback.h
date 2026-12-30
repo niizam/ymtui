@@ -25,9 +25,9 @@ void playback_library(Results *tracks);
 const Track *playback_current(void);
 void playback_stop(void);
 bool playback_active(void);
-/* Reads worker updates. Returns true when the screen should be redrawn. */
 enum SaveStatus { SAVE_NONE, SAVE_OK, SAVE_FAILED };
 const char *download_path(void);
+/* Reads worker updates. Returns true when the screen should be redrawn. */
 bool playback_poll(char *message, size_t size, bool *finished,
                    enum SaveStatus *saved);
 
