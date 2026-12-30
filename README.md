@@ -188,6 +188,40 @@ The reply waits for validation and the final file. Other calls and the
 TUI remain available. Client timeouts leave the download running. Press
 `D` in ymtui to cancel it. A concurrent download returns `Busy`.
 
+### Lyrics over D-Bus
+
+`Lyrics` and `RomanizedLyrics` each take one video ID (`s`) and return
+one UTF-8 string (`s`) with line breaks preserved. Both use the same
+`org.ymtui.Queue` interface as the commands above. The requested song
+does not need to be playing. Neither method changes the Lyrics tab,
+the queue or playback.
+
+```sh
+dest=org.mpris.MediaPlayer2.ymtui
+path=/org/mpris/MediaPlayer2
+queue=org.ymtui.Queue
+id=iqmwMQW0alQ
+
+busctl --user --timeout=120s call "$dest" "$path" "$queue" Lyrics s "$id"
+busctl --user --timeout=120s call "$dest" "$path" "$queue" RomanizedLyrics s "$id"
+
+dbus-send --session --print-reply=literal --reply-timeout=120000 \
+  --dest="$dest" "$path" "$queue.Lyrics" string:"$id"
+dbus-send --session --print-reply=literal --reply-timeout=120000 \
+  --dest="$dest" "$path" "$queue.RomanizedLyrics" string:"$id"
+```
+
+`Lyrics` requests the original text from YouTube Music. Like the TUI,
+`RomanizedLyrics` sends lines containing Chinese, Japanese or Korean
+characters to Google Translate for transliteration. Other lines pass
+through unchanged. If no lines need romanization, it returns the original
+text without contacting Google Translate.
+
+One call of each kind can run concurrently. Errors under
+`org.ymtui.Queue.Error` include `Busy` for a second pending call of the
+same kind, `LyricsUnavailable` for a song without lyrics, and
+`LookupFailed` when fetching or romanizing fails.
+
 ## Downloads
 
 Downloads are saved by default to `$HOME/Music`, which is also the default

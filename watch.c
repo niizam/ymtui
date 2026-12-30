@@ -1,12 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "watch.h"
 #include "json.h"
+#include "roman.h"
 #include <curl/curl.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <signal.h>
-#include <stdio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,20 +164,26 @@ void parse_lyrics(Watch *w, const char *data) {
     Json *shelf = get(at(sections, i), "musicDescriptionShelfRenderer");
     if (!shelf)
       continue;
-    size_t size = 1;
-    Json *runs = get(get(shelf, "description"), "runs");
+    Json *description = get(shelf, "description");
+    Json *runs = get(description, "runs");
+    const char *simple = str(description, "simpleText");
+    size_t size = length(runs) ? 1 : strlen(simple) + 1;
     for (size_t j = 0; j < length(runs); j++)
       size += strlen(str(at(runs, j), "text"));
-    if (size > LYRICS_LIMIT)
-      size = LYRICS_LIMIT;
-    w->lyrics = calloc(size, 1);
-    if (!w->lyrics)
+    if (size > LYRICS_LIMIT) {
+      strcpy(w->error, "Lyrics too long");
       break;
-    if (runs)
+    }
+    w->lyrics = calloc(size, 1);
+    if (!w->lyrics) {
+      strcpy(w->error, "Out of memory");
+      break;
+    }
+    if (length(runs))
       for (size_t j = 0; j < length(runs); j++)
         append(w->lyrics, size, str(at(runs, j), "text"));
     else
-      append(w->lyrics, size, str(get(shelf, "description"), "simpleText"));
+      strcpy(w->lyrics, simple);
     runs_text(get(shelf, "footer"), w->source, sizeof w->source);
   }
   json_free(&doc);
@@ -379,13 +385,14 @@ static void load_parts(const char *id, Watch *out, bool radio, bool lyrics,
       size_t n = strlen(payload);
       payload[n] = '}';
       payload[n + 1] = 0;
-      data = innertube(curl, "browse", payload, ignored);
+      data = innertube(curl, "browse", payload, radio ? ignored : out->error);
       free(payload);
       if (data) {
         parse_lyrics(out, data);
         free(data);
       }
-    }
+    } else if (!radio)
+      strcpy(out->error, "Out of memory");
   }
   if (related && *related_id) {
     payload = quoted_pair("browseId", related_id);
@@ -475,8 +482,19 @@ static bool start_job(int which, const char *id) {
     signal(SIGTERM, SIG_DFL);
     Watch w = {0};
     load_parts(id, &w, which == QUEUE_JOB || which == PREVIEW_JOB + RADIO,
-               which == LYRICS_JOB,
+               which == LYRICS_JOB || which == PREVIEW_JOB + ORIGINAL_TEXT ||
+                   which == PREVIEW_JOB + ROMAN_TEXT,
                which == QUEUE_JOB || which == PREVIEW_JOB + RELATED);
+    // Run in this lookup's child, leaving the Lyrics tab's worker alone.
+    if (which == PREVIEW_JOB + ROMAN_TEXT && !*w.error && w.lyrics &&
+        roman_has_cjk(w.lyrics, strlen(w.lyrics))) {
+      char *text = romanize_with(w.lyrics, w.error, NULL);
+      if (text) {
+        free(w.lyrics);
+        w.lyrics = text;
+      } else if (!*w.error)
+        strcpy(w.error, "Romanization failed");
+    }
     size_t n = w.lyrics ? strlen(w.lyrics) : 0;
     int fd = fileno(file);
     bool ok = write_all(fd, &w, offsetof(Watch, lyrics)) &&
@@ -505,10 +523,12 @@ static bool poll_job(int which, Watch *out) {
   watch_free(out);
   size_t n = 0;
   int fd = jobs[which].fd;
+  size_t limit =
+      which == PREVIEW_JOB + ROMAN_TEXT ? 4 * LYRICS_LIMIT : LYRICS_LIMIT;
   bool ok = done == jobs[which].pid && WIFEXITED(status) &&
             !WEXITSTATUS(status) && lseek(fd, 0, SEEK_SET) == 0 &&
             read_all(fd, out, offsetof(Watch, lyrics)) &&
-            read_all(fd, &n, sizeof n) && n < LYRICS_LIMIT;
+            read_all(fd, &n, sizeof n) && n < limit;
   out->lyrics = NULL;
   if (ok && n) {
     out->lyrics = calloc(n + 1, 1);

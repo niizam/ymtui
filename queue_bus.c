@@ -8,6 +8,7 @@
 #define ROWS "a(usssssb)"
 #define TRACKS "<arg name='tracks' type='" ROWS "' direction='out'/>"
 #define ID "<arg name='video_id' type='s'/>"
+#define TEXT "<arg name='lyrics' type='s' direction='out'/>"
 #define INDEX "<arg name='index' type='u'/>"
 const char queue_xml[] =
     "<interface name='" QUEUE_INTERFACE "'>"
@@ -22,6 +23,8 @@ const char queue_xml[] =
     "<method name='Download'>" ID "<arg name='directory' type='s'/>"
     "<arg name='filename' type='s'/><arg name='path' type='s' "
     "direction='out'/></method>"
+    "<method name='Lyrics'>" ID TEXT "</method>"
+    "<method name='RomanizedLyrics'>" ID TEXT "</method>"
     "<method name='Autoplay'>" ID TRACKS "</method>"
     "<method name='Recommendations'>" ID TRACKS "</method>"
     "<method name='StartAutoplay'>" ID "</method>"
@@ -40,7 +43,7 @@ static const Queue *queue;
 static const Order *order;
 static const Results *saved;
 static Results results, local;
-static WatchList lists[PREVIEW_COUNT];
+static WatchList radio, related;
 // Bus frames are recycled on each tick. Only the routing fields survive
 // until an asynchronous operation completes.
 typedef struct {
@@ -132,6 +135,26 @@ static void preview_call(Call *c, const char *id, enum Preview kind) {
   else
     defer(&preview[kind], c);
 }
+static void reply_lyrics(Call *c, const char *text) {
+  if (!text || !*text) {
+    bus_error(c, ERROR "LyricsUnavailable");
+    return;
+  }
+  // A D-Bus string includes a 32-bit length and a trailing NUL.
+  Message m = {0};
+  size_t size = strlen(text) + 5;
+  if (size > sizeof m.bytes) {
+    m.external = malloc(size);
+    if (!m.external) {
+      bus_error(c, "org.freedesktop.DBus.Error.NoMemory");
+      return;
+    }
+    m.capacity = size;
+  }
+  put_text(&m, text);
+  bus_reply(c, "s", &m);
+  free(m.external);
+}
 void queue_bus_poll(void) {
   if (searching(BUS_SEARCH)) {
     pump(BUS_SEARCH, -1, 0);
@@ -149,18 +172,21 @@ void queue_bus_poll(void) {
       continue;
     if (*response.error)
       bus_error(c, ERROR "LookupFailed");
+    else if (i == ORIGINAL_TEXT || i == ROMAN_TEXT)
+      reply_lyrics(c, response.lyrics);
     else {
-      lists[i] = i == RADIO ? response.queue : response.recommended;
-      reply_tracks(c, lists[i].tracks, lists[i].count);
+      WatchList *list = i == RADIO ? &radio : &related;
+      *list = i == RADIO ? response.queue : response.recommended;
+      reply_tracks(c, list->tracks, list->count);
     }
+    watch_free(&response);
     c->serial = 0;
   }
 }
 static Track lookup(const char *id) {
-  const Track *tracks[] = {results.tracks, lists[RADIO].tracks,
-                           lists[RELATED].tracks, local.tracks};
-  size_t counts[] = {results.count, lists[RADIO].count, lists[RELATED].count,
-                     local.count};
+  const Track *tracks[] = {results.tracks, radio.tracks, related.tracks,
+                           local.tracks};
+  size_t counts[] = {results.count, radio.count, related.count, local.count};
   for (size_t i = 0; i < sizeof counts / sizeof *counts; i++)
     for (size_t j = 0; j < counts[i]; j++)
       if (!strcmp(id, tracks[i][j].id))
@@ -186,17 +212,25 @@ bool queue_bus_call(Call *c) {
   const char *name = c->member;
   if (strlen(c->sender) >= sizeof search.sender)
     goto invalid;
-  if (!strcmp(name, "Search") || !strcmp(name, "Autoplay") ||
-      !strcmp(name, "Recommendations")) {
-    const char *text = read_text(r);
+  static const char *const lookups[PREVIEW_COUNT] = {
+      [RADIO] = "Autoplay",
+      [RELATED] = "Recommendations",
+      [ORIGINAL_TEXT] = "Lyrics",
+      [ROMAN_TEXT] = "RomanizedLyrics"};
+  if (!strcmp(name, "Search")) {
+    const char *query = read_text(r);
     if (strcmp(c->sig, "s") || !valid(r))
       goto invalid;
-    if (!strcmp(name, "Search"))
-      search_call(c, text);
-    else if (valid_id(text))
-      preview_call(c, text, !strcmp(name, "Autoplay") ? RADIO : RELATED);
-    else
+    search_call(c, query);
+    return false;
+  }
+  for (int i = 0; i < PREVIEW_COUNT; i++) {
+    if (strcmp(name, lookups[i]))
+      continue;
+    const char *id = read_text(r);
+    if (strcmp(c->sig, "s") || !valid(r) || !valid_id(id))
       goto invalid;
+    preview_call(c, id, i);
     return false;
   }
   if (!strcmp(name, "ListQueue") || !strcmp(name, "ListSaved") ||

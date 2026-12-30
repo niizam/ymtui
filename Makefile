@@ -17,7 +17,7 @@ main.o playback.o state.o test.o: state.h
 state.o: json.h
 main.o test.o: views.h
 watch.o roman.o: json.h
-main.o test.o roman.o: roman.h
+main.o test.o roman.o watch.o: roman.h
 main.o mpris.o: mpris.h
 main.o mpris.o queue_bus.o: queue_bus.h bus.h watch.h engine.h
 bus.o: bus.h

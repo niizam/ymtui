@@ -124,6 +124,10 @@ static void watch_tests(void) {
          !strncmp(w.lyrics, "手の平で崩れる", strlen("手の平で崩れる")));
   assert(strchr(w.lyrics, '\n'));
   assert(!strcmp(w.source, "Source: LyricFind"));
+  parse_lyrics(&w, "{\"contents\":{\"sectionListRenderer\":{\"contents\":["
+                   "{\"musicDescriptionShelfRenderer\":{\"description\":"
+                   "{\"simpleText\":\"Test\\n雪\"}}}]}}}");
+  assert(w.lyrics && !strcmp(w.lyrics, "Test\n雪"));
   parse_lyrics(&w, "{\"contents\":{}}");
   assert(!w.lyrics && !w.source[0]);
 

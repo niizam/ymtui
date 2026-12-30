@@ -21,7 +21,7 @@ typedef struct {
 /* Loads the watch page queue, recommendations and lyrics synchronously. */
 void watch_load(const char *id, Watch *out, bool full);
 /* Independent read-only requests for the bus, separate from playback. */
-enum Preview { RADIO, RELATED, PREVIEW_COUNT };
+enum Preview { RADIO, RELATED, ORIGINAL_TEXT, ROMAN_TEXT, PREVIEW_COUNT };
 bool preview_start(enum Preview kind, const char *id);
 bool preview_poll(enum Preview kind, Watch *out);
 void preview_cancel(void);

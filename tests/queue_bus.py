@@ -74,8 +74,9 @@ def check_library(home, proxy):
     rejected("DownloadFailed", "Download", "sss", "ddddddddddd", str(dest), "broken")
     assert not (dest / "broken.webm").exists()
 
-    for method in ("Autoplay", "Recommendations"):
+    for method in ("Autoplay", "Recommendations", "Lyrics", "RomanizedLyrics"):
         rejected("InvalidArgs", method, "s", "bad")
+        rejected("InvalidArgs", method, "u", "0")
         with subprocess.Popen([*BUS, method, "s", "ddddddddddd"],
                               stderr=subprocess.PIPE) as pending:
             conn, _ = proxy.accept()
