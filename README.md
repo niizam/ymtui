@@ -57,9 +57,12 @@ to fetch and display the artwork. Set `NO_COLOR=1` for monochrome display.
 
 ## Downloads
 
-`--local` opens the first 50 matching files in
-`~/Downloads/ytengine/downloads` without contacting YouTube. Set
-`YMTUI_LIBRARY` to use a different directory. The player matches by
+Downloads are saved by default to `$HOME/Music`, which is also the default
+local library. The directory is created when you save a song if it does
+not exist. `--local` opens the first 50 matching files there without
+contacting YouTube. Set
+`YMTUI_LIBRARY` to use a different directory for both downloads and local
+playback. The player matches by
 the 11-character video ID in filenames like `Artist - Title [video_id123].webm`.
 The native decoder supports mono and stereo Opus in WebM with one packet
 per block, as used by YouTube. MP3 and M4A files are skipped.

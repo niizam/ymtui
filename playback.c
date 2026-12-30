@@ -35,7 +35,7 @@ static const char *library_dir(void) {
   const char *base = getenv("YMTUI_LIBRARY");
   if (!base || !*base) {
     const char *home = getenv("HOME");
-    if (!home || snprintf(dir, sizeof dir, "%s/Downloads/ytengine/downloads",
+    if (!home || snprintf(dir, sizeof dir, "%s/Music",
                           home) >= (int)sizeof dir)
       return NULL;
     base = dir;
