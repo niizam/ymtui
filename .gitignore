@@ -1,3 +1,4 @@
 *.o
 /ymtui
 /test_engine
+/tests/test_dbus

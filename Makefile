@@ -44,12 +44,20 @@ test_engine: $(TEST_OBJECTS)
 check: test_engine
 	./test_engine
 
-check-dbus: ymtui
-	dbus-run-session -- python3 tests/queue_bus.py
+tests/test_dbus.o: tests/test_dbus.c tests/proc.h bus.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ tests/test_dbus.c
+tests/proc.o: tests/proc.c tests/proc.h
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(WARN) -c -o $@ tests/proc.c
+
+tests/test_dbus: tests/test_dbus.o tests/proc.o bus.o
+	$(CC) $(LDFLAGS) -o $@ tests/test_dbus.o tests/proc.o bus.o
+
+check-dbus: ymtui tests/test_dbus
+	./tests/test_dbus
 
 install: ymtui
 	mkdir -p "$(DESTDIR)$(PREFIX)/bin"
 	cp ymtui "$(DESTDIR)$(PREFIX)/bin/ymtui"
 
 clean:
-	rm -f ymtui test_engine $(OBJECTS) test.o
+	rm -f ymtui test_engine tests/test_dbus $(OBJECTS) test.o tests/test_dbus.o tests/proc.o
