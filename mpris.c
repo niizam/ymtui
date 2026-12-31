@@ -181,6 +181,37 @@ static void introspect(Call *c) {
   bus_reply(c, "s", &m);
 }
 static bool valid(Reader *r) { return !r->bad && r->at == r->n; }
+static bool set_property(Reader *r, const Property *p) {
+  if (strcmp(read_sig(r), p->type))
+    return false;
+
+  if (!strcmp(p->name, "Shuffle")) {
+    uint32_t shuffle = read32(r);
+    if (!valid(r) || shuffle > 1)
+      return false;
+    order->shuffle = shuffle;
+  } else if (!strcmp(p->name, "LoopStatus")) {
+    const char *mode = read_text(r);
+    size_t count = sizeof loops / sizeof loops[0];
+    size_t i = 0;
+    while (i < count && strcmp(mode, loops[i]))
+      i++;
+    if (!valid(r) || i == count)
+      return false;
+    order->repeat = (enum Repeat)i;
+  } else if (!strcmp(p->name, "Volume")) {
+    uint64_t bits = read64(r);
+    double volume;
+    memcpy(&volume, &bits, sizeof volume);
+    if (!valid(r) || !(volume >= 0))
+      return false;
+    playback_volume(volume >= 1 ? 100 : (int)(volume * 100 + 0.5));
+  } else {
+    return false;
+  }
+  return true;
+}
+
 static void property_call(Call *c) {
   Reader *r = &c->body;
   const char *iface = read_text(r);
@@ -213,36 +244,12 @@ static void property_call(Call *c) {
       bus_error(c, ERROR "PropertyReadOnly");
       return;
     }
-    if (strcmp(read_sig(r), p->type)) {
-      bus_error(c, ERROR "InvalidArgs");
+    if (set_property(r, p)) {
+      changed = true;
+      bus_reply(c, "", NULL);
       return;
     }
-    if (!strcmp(name, "Shuffle")) {
-      uint32_t v = read32(r);
-      if (!valid(r) || v > 1)
-        goto invalid;
-      order->shuffle = v;
-    } else if (!strcmp(name, "LoopStatus")) {
-      const char *v = read_text(r);
-      size_t i = 0;
-      while (i < 3 && strcmp(v, loops[i]))
-        i++;
-      if (!valid(r) || i == 3)
-        goto invalid;
-      order->repeat = (enum Repeat)i;
-    } else {
-      uint64_t bits = read64(r);
-      double v;
-      memcpy(&v, &bits, sizeof v);
-      if (!valid(r) || !(v >= 0))
-        goto invalid;
-      playback_volume(v >= 1 ? 100 : (int)(v * 100 + 0.5));
-    }
-    changed = true;
-    bus_reply(c, "", NULL);
-    return;
   }
-invalid:
   bus_error(c, ERROR "InvalidArgs");
 }
 static void dispatch(Call *c) {

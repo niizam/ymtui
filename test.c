@@ -183,6 +183,19 @@ static void queue_tests(void) {
   assert(order_next(&q, &o, false, true) == 1);
   queue_remove(&q, 4);
   assert(q.count == 4);
+  o.gap = q.count;
+  assert(order_next(&q, &o, false, true) == 1);
+  o.priority[0] = 0;
+  assert(order_next(&q, &o, false, true) == q.count);
+  assert(order_next(&q, &o, true, true) == 0);
+  o.gap = 2;
+  assert(order_next(&q, &o, false, true) == 2);
+
+  o = (Order){.repeat = REPEAT_ALL};
+  order_play(&o, &q.tracks[0]);
+  assert(order_previous(&q, &o, false) == q.count - 1);
+  assert(order_previous(&q, &o, true) == q.count - 1);
+
   o = (Order){.shuffle = true};
   bool seen[QUEUE_LIMIT] = {0};
   size_t last = 0, previous = 0;

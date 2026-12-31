@@ -12,6 +12,18 @@
 #define DAEMON "org.freedesktop.DBus"
 #define SERVICE "org.mpris.MediaPlayer2.ymtui"
 
+enum { METHOD_CALL = 1, METHOD_RETURN = 2, ERROR_REPLY = 3, SIGNAL = 4 };
+enum {
+  FIELD_PATH = 1,
+  FIELD_INTERFACE = 2,
+  FIELD_MEMBER = 3,
+  FIELD_ERROR_NAME = 4,
+  FIELD_REPLY_SERIAL = 5,
+  FIELD_DESTINATION = 6,
+  FIELD_SENDER = 7,
+  FIELD_SIGNATURE = 8
+};
+
 // The bus transports a byte stream. Keep incomplete frames across UI ticks.
 static struct {
   int fd;
@@ -168,26 +180,26 @@ static void emit(int kind, const Call *c, const char *path, const char *iface,
   Message h = {0};
   byte(&h, 'l');
   byte(&h, kind);
-  byte(&h, kind == 1 ? 0 : 1);
+  byte(&h, kind == METHOD_CALL ? 0 : 1);
   byte(&h, 1);
   put32(&h, body ? (uint32_t)body->n : 0);
   if (!++bus.serial)
     ++bus.serial;
   put32(&h, bus.serial);
   put32(&h, 0);
-  field(&h, 1, "o", path);
-  field(&h, 2, "s", iface);
-  field(&h, 3, "s", member);
-  field(&h, 4, "s", error);
+  field(&h, FIELD_PATH, "o", path);
+  field(&h, FIELD_INTERFACE, "s", iface);
+  field(&h, FIELD_MEMBER, "s", member);
+  field(&h, FIELD_ERROR_NAME, "s", error);
   if (c) {
     pad(&h, 8);
-    byte(&h, 5);
+    byte(&h, FIELD_REPLY_SERIAL);
     put_sig(&h, "u");
     put32(&h, c->serial);
-    field(&h, 6, "s", c->sender);
-  } else if (kind == 1)
-    field(&h, 6, "s", DAEMON);
-  field(&h, 8, "g", sig);
+    field(&h, FIELD_DESTINATION, "s", c->sender);
+  } else if (kind == METHOD_CALL)
+    field(&h, FIELD_DESTINATION, "s", DAEMON);
+  field(&h, FIELD_SIGNATURE, "g", sig);
   patch32(&h, 12, (uint32_t)h.n - 16);
   pad(&h, 8);
   if (h.bad)
@@ -197,25 +209,25 @@ static void emit(int kind, const Call *c, const char *path, const char *iface,
     enqueue(body->external ? body->external : body->bytes, body->n);
 }
 void bus_reply(const Call *c, const char *sig, const Message *m) {
-  emit(2, c, NULL, NULL, NULL, NULL, sig, m);
+  emit(METHOD_RETURN, c, NULL, NULL, NULL, NULL, sig, m);
 }
 void bus_error(const Call *c, const char *name) {
   Message m = {0};
   put_text(&m, name);
-  emit(3, c, NULL, NULL, NULL, name, "s", &m);
+  emit(ERROR_REPLY, c, NULL, NULL, NULL, name, "s", &m);
 }
 void bus_signal(const char *path, const char *iface, const char *member,
                 const char *sig, const Message *m) {
   if (bus.state == READY)
-    emit(4, NULL, path, iface, member, NULL, sig, m);
+    emit(SIGNAL, NULL, path, iface, member, NULL, sig, m);
 }
 static void registration(bool claim) {
   Message m = {0};
   if (claim) {
     put_text(&m, SERVICE);
-    put32(&m, 4);
-  } // DO_NOT_QUEUE
-  emit(1, NULL, "/org/freedesktop/DBus", DAEMON,
+    put32(&m, 4); // DO_NOT_QUEUE
+  }
+  emit(METHOD_CALL, NULL, "/org/freedesktop/DBus", DAEMON,
        claim ? "RequestName" : "Hello", NULL, claim ? "su" : "", &m);
   bus.waiting = bus.serial;
   bus.state = claim ? CLAIM : HELLO;
@@ -300,8 +312,8 @@ static bool headers(Reader r, Call *c) {
     if (r.bad)
       return false;
     if (!strcmp(sig, "u")) {
-      uint32_t u = (uint32_t)number(&r, 4);
-      if (code == 5)
+      uint32_t u = read32(&r);
+      if (code == FIELD_REPLY_SERIAL)
         c->reply = u;
     } else {
       const char *s;
@@ -312,19 +324,19 @@ static bool headers(Reader r, Call *c) {
       else
         return false;
       switch (code) {
-      case 1:
+      case FIELD_PATH:
         c->path = s;
         break;
-      case 2:
+      case FIELD_INTERFACE:
         c->interface = s;
         break;
-      case 3:
+      case FIELD_MEMBER:
         c->member = s;
         break;
-      case 7:
+      case FIELD_SENDER:
         c->sender = s;
         break;
-      case 8:
+      case FIELD_SIGNATURE:
         c->sig = s;
         break;
       }
@@ -360,9 +372,9 @@ static size_t consume(void (*dispatch)(Call *)) {
             .interface = "",
             .path = "",
             .member = ""};
-  size_t body = number(&r, 4);
-  c.serial = (uint32_t)number(&r, 4);
-  size_t fields = number(&r, 4);
+  size_t body = read32(&r);
+  c.serial = read32(&r);
+  size_t fields = read32(&r);
   if (fields > sizeof bus.in - 16 ||
       body > sizeof bus.in - 16 - align_to(fields, 8)) {
     bus_close();
@@ -377,15 +389,14 @@ static size_t consume(void (*dispatch)(Call *)) {
   c.body = (Reader){bus.in + at, body, 0, r.big, false};
   if (bus.state != READY && c.reply == bus.waiting && c.sender &&
       !strcmp(c.sender, DAEMON)) {
-    if (c.type != 2)
-      bus_close();
-    else if (bus.state == HELLO)
+    if (c.type == METHOD_RETURN && bus.state == HELLO)
       registration(true);
-    else if (number(&c.body, 4) == 1)
+    else if (c.type == METHOD_RETURN && read32(&c.body) == 1)
       bus.state = READY;
     else
       bus_close();
-  } else if (bus.state == READY && c.type == 1 && c.sender && c.serial)
+  } else if (bus.state == READY && c.type == METHOD_CALL && c.sender &&
+             c.serial)
     dispatch(&c);
   return at + body;
 }
