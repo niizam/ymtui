@@ -1,5 +1,6 @@
 #ifndef YMTUI_BUS_H
 #define YMTUI_BUS_H
+#include <poll.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@ typedef struct {
 
 void bus_open(void);
 void bus_close(void);
+struct pollfd bus_pollfd(void);
 bool bus_poll(void (*dispatch)(Call *));
 void bus_reply(const Call *, const char *sig, const Message *);
 void bus_error(const Call *, const char *name);

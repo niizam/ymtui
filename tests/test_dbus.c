@@ -1,15 +1,15 @@
-#define _XOPEN_SOURCE 700
 #include "proc.h"
 #include "../bus.h"
 #include <arpa/inet.h>
 #include <errno.h>
-#include <netinet/in.h>
-#include <strings.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -125,7 +125,9 @@ static void client_fill(Test *t, Client *c, long long until) {
     CHECK(n > 0);
     c->len += (size_t)n;
   }
-  CHECK(proc_pump(&t->session, until));
+  // Drain child output without sleeping between chunks of a large reply.
+  proc_pump(&t->session, now_ms());
+  CHECK(proc_left(&t->session, until) > 0);
 }
 
 static void client_drop(Client *c, size_t n) {
@@ -583,7 +585,7 @@ static void build_env(Test *t) {
 }
 
 static void start_bus(Test *t) {
-  char *argv[] = {"/usr/bin/dbus-daemon", "--session", "--nofork",
+  char *argv[] = {"dbus-daemon", "--session", "--nofork",
                   "--print-address=1", NULL};
   t->bus = proc_spawn(&t->session, "dbus-daemon", argv, t->env, false);
   long long until = proc_until(&t->session, CALL_TIMEOUT);

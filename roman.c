@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
 #include "roman.h"
 #include "http_buffer.h"
 #include "json.h"

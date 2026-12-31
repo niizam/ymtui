@@ -1,4 +1,3 @@
-#define _XOPEN_SOURCE 700
 #include "ui.h"
 #include "playback.h"
 #include <stdio.h>

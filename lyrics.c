@@ -1,4 +1,3 @@
-#define _XOPEN_SOURCE 700
 #include "lyrics.h"
 #include "roman.h"
 #include <stdio.h>

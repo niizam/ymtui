@@ -1,4 +1,3 @@
-#define _XOPEN_SOURCE 700
 #include "dialog.h"
 #include "playback.h"
 #include <stdio.h>

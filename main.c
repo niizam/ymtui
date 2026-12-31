@@ -1,5 +1,5 @@
-#define _XOPEN_SOURCE 700
 #include "app.h"
+#include "bus.h"
 #include "ui.h"
 #include <curl/curl.h>
 #include <errno.h>
@@ -41,10 +41,13 @@ static int interactive(App *app, bool start_local, bool plain) {
       if (!searching(UI_SEARCH))
         dirty = true;
     } else {
-      struct pollfd f = {0, POLLIN, 0};
-      ready = poll(&f, 1, 80);
-      if (ready < 0 && errno != EINTR)
+      struct pollfd fds[] = {{0, POLLIN, 0}, bus_pollfd()};
+      if (poll(fds, 2, 80) < 0) {
+        if (errno == EINTR)
+          continue;
         break;
+      }
+      ready = fds[0].revents;
     }
     if (ready > 0) {
       int c = term_key();

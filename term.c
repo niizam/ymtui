@@ -1,4 +1,3 @@
-#define _XOPEN_SOURCE 700
 #include "term.h"
 #include <poll.h>
 #include <signal.h>

@@ -1,4 +1,3 @@
-#define _XOPEN_SOURCE 700
 #include "proc.h"
 #include <dirent.h>
 #include <errno.h>
@@ -112,8 +111,9 @@ static void nonblock(int fd) {
 }
 
 static int open_pty(int *slave) {
-  int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+  int master = posix_openpt(O_RDWR | O_NOCTTY);
   CHECK(master >= 0 && !grantpt(master) && !unlockpt(master));
+  CHECK(fcntl(master, F_SETFD, FD_CLOEXEC) == 0);
   const char *name = ptsname(master);
   CHECK(name);
   *slave = open(name, O_RDWR | O_NOCTTY | O_CLOEXEC);
@@ -163,8 +163,8 @@ Proc *proc_spawn(Session *s, const char *name, char *const argv[],
   // Each child leads its own group so descendants die with it.
   posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETPGROUP);
   posix_spawnattr_setpgroup(&attr, 0);
-  int rc = posix_spawn(&p->pid, argv[0], &fa, &attr, argv,
-                       env ? env : environ);
+  int rc = posix_spawnp(&p->pid, argv[0], &fa, &attr, argv,
+                        env ? env : environ);
   posix_spawn_file_actions_destroy(&fa);
   posix_spawnattr_destroy(&attr);
   if (slave >= 0)

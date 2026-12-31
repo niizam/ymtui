@@ -9,8 +9,14 @@ Build and run
   development files for libcurl 7.66+ and libopus. The source includes
   miniaudio and hojson. Use a UTF-8 terminal at least 42 by 10.
 
-  bmake
-  bmake check
+  FreeBSD    pkg install curl opus
+  OpenBSD    pkg_add curl opus
+
+  Use the system make on either BSD. Playback uses OSS on FreeBSD and
+  sndio on OpenBSD. Set LOCALBASE if packages are outside /usr/local.
+
+  make
+  make check
   ./ymtui
   ./ymtui "search terms"
   ./ymtui --local
@@ -42,10 +48,14 @@ Files and desktop controls
   Downloads default to ~/Music. Audio, queue, saved songs and playback
   state live in ~/.cache/ytm/. The last song restores paused.
 
-  On Linux, use MPRIS for playback and org.ymtui.Queue for search,
-  queue management, downloads and lyrics. To list methods while running:
+  With a D-Bus session, use MPRIS for playback and org.ymtui.Queue for
+  search, queue management, downloads and lyrics. For make check-dbus,
+  install dbus (on OpenBSD its package needs the xbase set).
 
-  busctl --user introspect org.mpris.MediaPlayer2.ymtui /org/mpris/MediaPlayer2
+  To list methods while ymtui is running, use
+
+  dbus-send --session --print-reply --dest=org.mpris.MediaPlayer2.ymtui \
+    /org/mpris/MediaPlayer2 org.freedesktop.DBus.Introspectable.Introspect
 
 License
 

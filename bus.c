@@ -1,4 +1,3 @@
-#define _POSIX_C_SOURCE 200809L
 #include "bus.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -400,6 +399,10 @@ static size_t consume(void (*dispatch)(Call *)) {
     dispatch(&c);
   return at + body;
 }
+struct pollfd bus_pollfd(void) {
+  return (struct pollfd){bus.fd, POLLIN | (bus.queued ? POLLOUT : 0), 0};
+}
+
 bool bus_poll(void (*dispatch)(Call *)) {
   flush();
   for (int budget = 0; bus.fd >= 0 && budget < 128; budget++) {
