@@ -12,14 +12,15 @@
 #define ERROR "org.freedesktop.DBus.Error."
 static Track current;
 static Order *order;
-static void (*set_paused)(bool);
-static void (*stop_track)(void);
+static void *callback_ctx;
+static void (*set_paused)(void *, bool);
+static void (*stop_track)(void *);
 static const char *loops[] = {"None", "Track", "Playlist"};
 static Player last;
 static bool changed, ready;
 static bool playable, has_next, has_previous;
-static void (*previous_track)(void);
-static void (*next_track)(void);
+static void (*previous_track)(void *);
+static void (*next_track)(void *);
 static void track_path(char path[80]) {
   snprintf(path, 80, PATH "/track/t%s", current.id);
   for (char *p = path; *p; p++)
@@ -308,27 +309,29 @@ static void dispatch(Call *c) {
     return;
   } else if (!strcmp(name, "Previous")) {
     if (has_previous)
-      previous_track();
+      previous_track(callback_ctx);
   } else if (!strcmp(name, "Next")) {
     if (has_next)
-      next_track();
+      next_track(callback_ctx);
     changed = true;
   } else if (!strcmp(name, "Stop")) {
-    stop_track();
+    stop_track(callback_ctx);
     changed = true;
   } else if (!strcmp(name, "PlayPause"))
-    set_paused(*current.id && !player.paused);
+    set_paused(callback_ctx, *current.id && !player.paused);
   else if (!strcmp(name, "Play") || !strcmp(name, "Pause"))
-    set_paused(!strcmp(name, "Pause"));
+    set_paused(callback_ctx, !strcmp(name, "Pause"));
   else {
     bus_error(c, ERROR "UnknownMethod");
     return;
   }
   bus_reply(c, "", NULL);
 }
-void mpris_init(Order *modes, void (*next)(void), void (*previous)(void),
-                void (*pause)(bool), void (*stop)(void)) {
+void mpris_init(Order *modes, void *ctx, void (*next)(void *),
+                void (*previous)(void *), void (*pause)(void *, bool),
+                void (*stop)(void *)) {
   order = modes;
+  callback_ctx = ctx;
   set_paused = pause;
   stop_track = stop;
   next_track = next;

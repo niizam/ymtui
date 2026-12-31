@@ -6,6 +6,9 @@
 #include "watch.h"
 #include "roman.h"
 #include "json.h"
+#include "lyrics.h"
+#include "search.h"
+#include "term.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,6 +34,7 @@ static void watch_tests(void);
 static void queue_tests(void);
 static void view_tests(void);
 static void roman_tests(void);
+static void ui_state_tests(void);
 int main(void) {
   JsonDoc doc =
       json_parse("{\"title\":\"\\u00c9tude \\ud83c\\udfb5\","
@@ -69,6 +73,7 @@ int main(void) {
   queue_tests();
   view_tests();
   roman_tests();
+  ui_state_tests();
   puts("engine tests passed");
 }
 
@@ -441,4 +446,62 @@ static void roman_tests(void) {
   assert(newlines == 103);
   free(text);
   free(big);
+}
+
+static void ui_state_tests(void) {
+  const char *s = "aÉ日b";
+  size_t i = strlen(s);
+  i = utf8_prev(s, i);
+  assert(s[i] == 'b');
+  i = utf8_prev(s, i);
+  assert(!strncmp(s + i, "日", 3));
+  i = utf8_prev(s, i);
+  assert(!strncmp(s + i, "É", 2));
+  i = utf8_prev(s, i);
+  assert(i == 0 && s[i] == 'a');
+  assert(utf8_prev(s, 0) == 0);
+  i = utf8_next(s, 0);
+  assert(!strncmp(s + i, "É", 2));
+  i = utf8_next(s, i);
+  assert(!strncmp(s + i, "日", 3));
+  i = utf8_next(s, i);
+  assert(s[i] == 'b');
+  assert(utf8_next(s, i) == strlen(s));
+
+  Search *search = calloc(1, sizeof *search);
+  assert(search);
+  strcpy(search->query, "old");
+  search_begin_edit(search);
+  assert(search->editing && !strcmp(search->draft, "old"));
+  assert(!search_edit(search, 21)); // Ctrl-U clears
+  assert(!*search->draft);
+  assert(!search_edit(search, ' '));
+  assert(!search_edit(search, 13)); // whitespace-only does not submit
+  assert(!search_edit(search, 'h'));
+  assert(!search_edit(search, 'i'));
+  assert(!search_edit(search, '!'));
+  assert(!search_edit(search, 127)); // backspace
+  assert(!strcmp(search->draft, " hi"));
+  assert(search_edit(search, 13));
+  assert(!strcmp(search->query, "hi"));
+  assert(!search_edit(search, 27));
+  assert(!search->editing);
+  search_set_video(search, "iqmwMQW0alQ");
+  assert(search->results.count == 1 &&
+         !strcmp(search->results.tracks[0].id, "iqmwMQW0alQ") &&
+         !strcmp(search->query, "iqmwMQW0alQ"));
+  free(search);
+
+  Lyrics *l = calloc(1, sizeof *l);
+  assert(l);
+  char notice[256] = {0};
+  lyrics_toggle_roman(l, notice, sizeof notice);
+  assert(!l->romanized && !strcmp(notice, "No lyrics to romanize"));
+  l->data.lyrics = strdup("English only");
+  assert(l->data.lyrics);
+  lyrics_toggle_roman(l, notice, sizeof notice);
+  assert(!l->romanized && !strcmp(notice, "No CJK lyrics to romanize"));
+  assert(!strcmp(lyrics_title(l), "Lyrics of the current track"));
+  lyrics_free(l);
+  free(l);
 }

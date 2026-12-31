@@ -1,0 +1,44 @@
+#ifndef YMTUI_APP_H
+#define YMTUI_APP_H
+
+#include "dialog.h"
+#include "lyrics.h"
+#include "search.h"
+#include "state.h"
+#include "term.h"
+#include "views.h"
+#include "watch.h"
+#include <stdbool.h>
+#include <stddef.h>
+
+typedef struct {
+  Track *tracks;
+  size_t count;
+} List;
+
+typedef struct {
+  Search search;
+  Results saved, local;
+  Queue queue;
+  Order order;
+  Views views;
+  size_t pos[LYRICS + 1];
+  char watch_seed[12];
+  bool waiting;
+  Session session;
+  bool checkpoint_paused;
+  Lyrics lyrics;
+  Dialog dialog;
+  char notice[256];
+  Term term;
+} App;
+
+List app_view(App *app);
+size_t app_saved_index(const App *app, const Track *t);
+void app_start(App *app, bool start_local);
+void app_input(App *app, int key);
+bool app_poll(App *app);
+void app_checkpoint(App *app, bool force);
+void app_close(App *app);
+
+#endif

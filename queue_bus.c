@@ -43,6 +43,9 @@ const char queue_xml[] =
 static const Queue *queue;
 static const Order *order;
 static const Results *saved;
+static void *callback_ctx;
+static QueueCommand on_command;
+static QueueDownload on_download;
 static Results results, local;
 static WatchList radio, related;
 // Bus frames are recycled on each tick. Only the routing fields survive
@@ -57,10 +60,14 @@ static void defer(Pending *p, const Call *c) {
   strcpy(p->sender, c->sender);
   p->call = (Call){.sender = p->sender, .serial = c->serial, .flags = c->flags};
 }
-void queue_bus_init(const Queue *q, const Order *o, const Results *library) {
+void queue_bus_init(const Queue *q, const Order *o, const Results *library,
+                    void *ctx, QueueCommand command, QueueDownload save) {
   queue = q;
   order = o;
   saved = library;
+  callback_ctx = ctx;
+  on_command = command;
+  on_download = save;
 }
 void queue_bus_close(void) {
   cancel_search(BUS_SEARCH);
@@ -261,7 +268,7 @@ bool queue_bus_call(Call *c) {
         !strcmp(file, ".") || !strcmp(file, "..") || !strcmp(file, ".webm"))
       goto invalid;
     Track t = lookup(id);
-    const char *error = queue_download(&t, dir, file);
+    const char *error = on_download(callback_ctx, &t, dir, file);
     if (error)
       bus_error(c, error);
     else
@@ -299,7 +306,7 @@ bool queue_bus_call(Call *c) {
       t = list->tracks[from];
     } else if (*c->sig == 'u' && (from >= queue->count || to >= queue->count))
       goto range;
-    const char *error = queue_command(method->action, &t, from, to);
+    const char *error = on_command(callback_ctx, method->action, &t, from, to);
     if (error)
       bus_error(c, error);
     else

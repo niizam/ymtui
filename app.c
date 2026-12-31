@@ -1,0 +1,661 @@
+#define _XOPEN_SOURCE 700
+#include "app.h"
+#include "mpris.h"
+#include "playback.h"
+#include "queue_bus.h"
+#include "tracks.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+List app_view(App *app) {
+  if (app->views.current == QUEUE)
+    return (List){app->queue.tracks, app->queue.count};
+  if (app->views.current == LYRICS)
+    return (List){NULL, 0};
+  Results *r = app->views.current == LOCAL   ? &app->local
+               : app->views.current == SAVED ? &app->saved
+                                             : &app->search.results;
+  return (List){r->tracks, r->count};
+}
+
+size_t app_saved_index(const App *app, const Track *t) {
+  return track_index(app->saved.tracks, app->saved.count, t->id);
+}
+
+static void refresh_local(App *app) {
+  playback_library(&app->local);
+  if (app->pos[LOCAL] >= app->local.count)
+    app->pos[LOCAL] = app->local.count ? app->local.count - 1 : 0;
+}
+
+static void toggle_local(App *app) {
+  if (app->views.current == LOCAL) {
+    app->views.current = SONGS;
+    return;
+  }
+  app->views.current = LOCAL;
+  refresh_local(app);
+}
+
+static void run_search(App *app) {
+  app->views.current = SONGS;
+  app->pos[SONGS] = 0;
+  search_start(&app->search);
+}
+
+void app_checkpoint(App *app, bool force) {
+  // Keep writes bounded during playback and flush the final position on exit.
+  const Track *now = playback_current();
+  bool changed = app->session.volume != player.volume ||
+                 app->session.repeat != app->order.repeat ||
+                 app->session.shuffle != app->order.shuffle;
+  if (now) {
+    bool track_changed = strcmp(app->session.track.id, now->id) != 0;
+    int delta = player.ms - app->session.ms;
+    if (track_changed || delta < 0 || delta >= 5000 ||
+        app->checkpoint_paused != player.paused || (player.paused && delta) ||
+        (force && delta) || changed) {
+      app->session.track = *now;
+      app->session.ms = player.ms;
+      app->session.total = player.total;
+      app->checkpoint_paused = player.paused;
+      changed = true;
+    }
+  }
+  if (!changed && !force)
+    return;
+  app->session.volume = player.volume;
+  app->session.repeat = app->order.repeat;
+  app->session.shuffle = app->order.shuffle;
+  if (!session_store(&app->session))
+    strcpy(app->notice, "Cannot write ~/.cache/ytm/state");
+}
+
+static void open_song(App *app, const Track *t, int ms, bool local_only) {
+  app->waiting = false;
+  order_play(&app->order, t);
+  if (lyrics_select(&app->lyrics, t->id))
+    app->pos[LYRICS] = 0;
+  mpris_stop();
+  if (playback_start(t, ms, local_only))
+    strcpy(app->notice, "Looking for audio...");
+  else
+    strcpy(app->notice, "Cannot start audio worker");
+}
+
+static bool store_queue(App *app) {
+  queue_bus_changed();
+  if (state_store(&app->queue, NULL))
+    return true;
+  strcpy(app->notice, "Cannot write ~/.cache/ytm/queue");
+  return false;
+}
+
+static bool remove_entry(App *app, size_t i) {
+  if (i >= app->queue.count)
+    return false;
+  if (!strcmp(app->order.current, app->queue.tracks[i].id))
+    app->order.gap = i;
+  else if (i < app->order.gap)
+    app->order.gap--;
+  if (!strcmp(app->order.priority, app->queue.tracks[i].id))
+    *app->order.priority = 0;
+  queue_remove(&app->queue, i);
+  if (app->pos[QUEUE] && app->pos[QUEUE] >= app->queue.count)
+    app->pos[QUEUE]--;
+  return store_queue(app);
+}
+
+static const char *enqueue_track(App *app, Track t, bool first) {
+  size_t old = queue_find(&app->queue, t.id), picks = 0;
+  for (size_t j = 0; j < app->queue.count; j++)
+    if (app->queue.kind[j] == '+' && j != old)
+      picks++;
+  if (picks >= LIMIT ||
+      (old == app->queue.count && app->queue.count == QUEUE_LIMIT)) {
+    strcpy(app->notice, "Queue full - remove a pick first");
+    return QUEUE_INTERFACE ".Error.Full";
+  }
+  if (!strcmp(app->order.current, t.id) && old < app->queue.count) {
+    app->queue.kind[old] = '+';
+    strcpy(app->notice, "Current song kept in queue");
+    return store_queue(app) ? NULL : QUEUE_INTERFACE ".Error.Storage";
+  }
+  if (old < app->order.gap)
+    app->order.gap--;
+  queue_remove(&app->queue, old);
+  size_t cur = queue_find(&app->queue, app->order.current);
+  size_t i = cur < app->queue.count ? cur + 1 : app->order.gap;
+  if (first)
+    strcpy(app->order.priority, t.id);
+  else {
+    if (!strcmp(app->order.priority, t.id))
+      *app->order.priority = 0;
+    for (size_t j = i; j < app->queue.count; j++)
+      if (app->queue.kind[j] == '+')
+        i = j + 1;
+  }
+  queue_insert(&app->queue, i, t, '+');
+  app->pos[QUEUE] = app->views.current == QUEUE ? i : 0;
+  snprintf(app->notice, sizeof app->notice, "%s  %.210s",
+           first ? "Playing next" : "Queued", t.title);
+  return store_queue(app) ? NULL : QUEUE_INTERFACE ".Error.Storage";
+}
+
+static void play_entry(App *app, size_t i) {
+  if (i >= app->queue.count)
+    return;
+  app->pos[QUEUE] = i;
+  open_song(app, &app->queue.tracks[i], 0, false);
+}
+
+static bool move_entry(App *app, size_t from, size_t to) {
+  if (from == to)
+    return true;
+  queue_move(&app->queue, from, to);
+  app->pos[QUEUE] = to;
+  *app->order.priority = 0;
+  return store_queue(app);
+}
+
+static bool clear_queue(App *app) {
+  app->queue.count = app->pos[QUEUE] = 0;
+  app->order =
+      (Order){.shuffle = app->order.shuffle, .repeat = app->order.repeat};
+  watch_cancel();
+  *app->watch_seed = 0;
+  app->waiting = false;
+  strcpy(app->notice, "Queue cleared");
+  return store_queue(app);
+}
+
+static Track resolve_track(const App *app, Track t, size_t index) {
+  if (index < app->queue.count && strcmp(app->queue.tracks[index].title, t.id))
+    return app->queue.tracks[index];
+  if (*t.title)
+    return t;
+  const Results *lists[] = {&app->search.results, &app->saved, &app->local};
+  for (size_t i = 0; i < sizeof lists / sizeof *lists; i++) {
+    const Results *list = lists[i];
+    size_t j = track_index(list->tracks, list->count, t.id);
+    if (j < list->count)
+      return list->tracks[j];
+  }
+  if (!strcmp(app->session.track.id, t.id))
+    return app->session.track;
+  strcpy(t.title, t.id);
+  strcpy(t.duration, "--:--");
+  return t;
+}
+
+static const char *set_saved(App *app, Track t, bool keep) {
+  size_t j = app_saved_index(app, &t);
+  bool exists = j < app->saved.count;
+  // Upgrade an ID-only entry once a search or playback resolves its title.
+  bool enrich = exists && !strcmp(app->saved.tracks[j].title, t.id) &&
+                *t.title && strcmp(t.title, t.id);
+  if (keep == exists && !(keep && enrich))
+    return NULL;
+  if (keep && !exists && app->saved.count == LIMIT) {
+    strcpy(app->notice, "Saved list full");
+    return QUEUE_INTERFACE ".Error.Full";
+  }
+  Results updated = app->saved;
+  if (keep) {
+    updated.tracks[j] = t;
+    if (!exists)
+      updated.count++;
+  } else {
+    updated.count--;
+    memmove(updated.tracks + j, updated.tracks + j + 1,
+            (updated.count - j) * sizeof t);
+  }
+  if (!state_store(NULL, &updated)) {
+    strcpy(app->notice, "Cannot write ~/.cache/ytm/saved");
+    return QUEUE_INTERFACE ".Error.Storage";
+  }
+  app->saved = updated;
+  if (app->pos[SAVED] && app->pos[SAVED] >= app->saved.count)
+    app->pos[SAVED]--;
+  if (!keep || !exists)
+    strcpy(app->notice, keep ? "Saved" : "Removed from saved");
+  queue_bus_saved_changed();
+  return NULL;
+}
+
+static void start_autoplay(App *app, const Track *t, bool local_only) {
+  bool pick = false;
+  for (size_t i = app->queue.count; i > 0; i--) {
+    bool match = !strcmp(app->queue.tracks[i - 1].id, t->id);
+    if (match && app->queue.kind[i - 1] == '+')
+      pick = true;
+    if (match || app->queue.kind[i - 1] != '+')
+      queue_remove(&app->queue, i - 1);
+  }
+  queue_insert(&app->queue, 0, *t, pick ? '+' : '*');
+  app->order =
+      (Order){.shuffle = app->order.shuffle, .repeat = app->order.repeat};
+  strcpy(app->watch_seed, t->id);
+  app->waiting = false;
+  app->pos[QUEUE] = 0;
+  store_queue(app);
+  watch_start(t->id);
+  open_song(app, t, 0, local_only);
+}
+
+static const char *bus_download(void *ctx, const Track *t, const char *dir,
+                                const char *name) {
+  App *app = ctx;
+  if (download_active())
+    return QUEUE_INTERFACE ".Error.Busy";
+  Track choice = resolve_track(app, *t, queue_find(&app->queue, t->id));
+  if (!download_start(&choice, dir, name, app->notice, sizeof app->notice))
+    return QUEUE_INTERFACE ".Error.DownloadFailed";
+  return NULL;
+}
+
+static const char *bus_command(void *ctx, enum QueueAction action,
+                               const Track *t, size_t from, size_t to) {
+  App *app = ctx;
+  const char *storage = QUEUE_INTERFACE ".Error.Storage";
+  switch (action) {
+  case SAVE_ID:
+  case UNSAVE_ID:
+    return set_saved(app,
+                     resolve_track(app, *t, queue_find(&app->queue, t->id)),
+                     action == SAVE_ID);
+  case START_AUTOPLAY:
+  case PLAY_LOCAL:
+  case PLAY_SAVED: {
+    Track seed = action == START_AUTOPLAY
+                     ? resolve_track(app, *t, queue_find(&app->queue, t->id))
+                     : *t;
+    start_autoplay(app, &seed, action == PLAY_LOCAL);
+    return playback_active() ? NULL : QUEUE_INTERFACE ".Error.Playback";
+  }
+  case CLEAR_QUEUE:
+    return clear_queue(app) ? NULL : storage;
+  case MOVE_ENTRY:
+    return move_entry(app, from, to) ? NULL : storage;
+  case REMOVE_AT:
+    return remove_entry(app, from) ? NULL : storage;
+  case PLAY_AT:
+    break;
+  case ADD_ID:
+  case NEXT_ID:
+  case PLAY_ID:
+    from = queue_find(&app->queue, t->id);
+    if (action != PLAY_ID || from == app->queue.count) {
+      const char *error =
+          enqueue_track(app, resolve_track(app, *t, from), action == NEXT_ID);
+      if (error || action != PLAY_ID)
+        return error;
+      from = queue_find(&app->queue, t->id);
+    }
+    break;
+  }
+  *app->order.priority = 0;
+  play_entry(app, from);
+  return playback_active() ? NULL : QUEUE_INTERFACE ".Error.Playback";
+}
+
+static void play_selection(App *app, const Track *selected) {
+  if (app->views.current == QUEUE) {
+    *app->order.priority = 0;
+    play_entry(app, app->pos[QUEUE]);
+    return;
+  }
+  start_autoplay(app, selected, app->views.current == LOCAL);
+}
+
+static void previous_track(App *app) {
+  size_t i = order_previous(&app->queue, &app->order, true);
+  if (i < app->queue.count)
+    play_entry(app, i);
+  else
+    strcpy(app->notice, "No previous song");
+}
+
+static void advance_track(App *app) {
+  size_t i = order_next(&app->queue, &app->order, false, true);
+  if (i == app->queue.count && watch_pending()) {
+    playback_stop();
+    mpris_stop();
+    app->waiting = true;
+    strcpy(app->notice, "Loading the Up next queue...");
+    return;
+  }
+  app->waiting = false;
+  if (app->queue.count && i == app->queue.count &&
+      app->order.repeat == REPEAT_ALL) {
+    i = order_next(&app->queue, &app->order, true, true);
+    play_entry(app, i);
+    app->order.cycle = app->order.used;
+    return;
+  }
+  if (i < app->queue.count)
+    play_entry(app, i);
+  else
+    strcpy(app->notice, app->queue.count ? "End of queue" : "Queue empty");
+}
+
+static void set_paused(App *app, bool pause) {
+  if (playback_active()) {
+    playback_pause(pause);
+  } else if (!pause) {
+    if (playback_current()) {
+      Track t = *playback_current();
+      open_song(app, &t, player.ms, false);
+    } else if (*app->session.track.id) {
+      open_song(app, &app->session.track, app->session.ms, false);
+    } else if (app->queue.count)
+      advance_track(app);
+  }
+}
+
+static void stop_track(App *app) {
+  strcpy(app->notice, "Stopped");
+  app_checkpoint(app, true);
+  playback_stop();
+  mpris_stop();
+  app->waiting = false;
+}
+
+static void mpris_next(void *ctx) { advance_track(ctx); }
+static void mpris_previous(void *ctx) { previous_track(ctx); }
+static void mpris_pause(void *ctx, bool pause) { set_paused(ctx, pause); }
+static void mpris_stop_cb(void *ctx) { stop_track(ctx); }
+
+// In a list the cursor selects a track. In Lyrics it selects the top row.
+static bool navigate(int c, size_t *index, size_t last, int page) {
+  size_t step = (size_t)page;
+  switch (c) {
+  case 'g':
+  case KEY_HOME:
+    *index = 0;
+    break;
+  case 'G':
+  case KEY_END:
+    *index = last;
+    break;
+  case 'k':
+  case KEY_UP:
+    if (*index)
+      (*index)--;
+    break;
+  case 'j':
+  case KEY_DOWN:
+    if (*index < last)
+      (*index)++;
+    break;
+  case KEY_PGUP:
+    *index = *index > step ? *index - step : 0;
+    break;
+  case KEY_PGDOWN:
+    *index = *index + step < last ? *index + step : last;
+    break;
+  default:
+    return false;
+  }
+  return true;
+}
+
+void app_input(App *app, int c) {
+  *app->notice = 0;
+  if (app->dialog.open) {
+    dialog_key(&app->dialog, c, app->notice, sizeof app->notice);
+    return;
+  }
+  if (app->search.editing) {
+    if (search_edit(&app->search, c))
+      run_search(app);
+    return;
+  }
+
+  List list = app_view(app);
+  size_t *index = &app->pos[app->views.current];
+  size_t last = list.count ? list.count - 1 : 0;
+  if (app->views.current == LYRICS)
+    last = app->lyrics.rows > (size_t)app->term.page
+               ? app->lyrics.rows - (size_t)app->term.page
+               : 0;
+  if (navigate(c, index, last, app->term.page))
+    return;
+  const Track *selected = list.count ? &list.tracks[*index] : NULL;
+  switch (c) {
+  case 'Q':
+    views_queue(&app->views);
+    break;
+  case 'L':
+    views_lyrics(&app->views);
+    break;
+  case 'a':
+  case 'p':
+    if (selected)
+      enqueue_track(app, *selected, c == 'p');
+    break;
+  case 'n':
+    advance_track(app);
+    break;
+  case 'b':
+    previous_track(app);
+    break;
+  case 'z':
+    app->order.shuffle = !app->order.shuffle;
+    strcpy(app->notice, app->order.shuffle ? "Shuffle on" : "Shuffle off");
+    break;
+  case 'R':
+    app->order.repeat = (app->order.repeat + 1) % 3;
+    strcpy(app->notice, app->order.repeat == REPEAT_ONE   ? "Repeat one"
+                        : app->order.repeat == REPEAT_ALL ? "Repeat all"
+                                                          : "Repeat off");
+    break;
+  case 'J':
+    if (app->views.current == QUEUE && *index < last)
+      move_entry(app, *index, *index + 1);
+    break;
+  case 'K':
+    if (app->views.current == QUEUE && *index > 0)
+      move_entry(app, *index, *index - 1);
+    break;
+  case 'r':
+    if (app->views.current == LYRICS) {
+      lyrics_toggle_roman(&app->lyrics, app->notice, sizeof app->notice);
+      break;
+    }
+    // fall through
+  case KEY_DELETE:
+    if (app->views.current == QUEUE && selected)
+      remove_entry(app, *index);
+    break;
+  case 'C':
+    if (app->views.current == QUEUE)
+      clear_queue(app);
+    break;
+  case 'd':
+    if (app->views.current != LYRICS)
+      dialog_open(&app->dialog, selected, app->notice, sizeof app->notice);
+    break;
+  case 'D':
+    if (download_active()) {
+      download_cancel();
+      queue_bus_download_done(QUEUE_INTERFACE ".Error.Cancelled");
+      strcpy(app->notice, "Download cancelled");
+    }
+    break;
+  case ' ':
+    set_paused(app, playback_current() && !player.paused);
+    break;
+  case KEY_LEFT:
+  case '<':
+    playback_seek(player.ms - 10000);
+    break;
+  case KEY_RIGHT:
+  case '>':
+    playback_seek(player.ms + 10000);
+    break;
+  case '+':
+  case '=':
+    playback_volume(player.volume + 5);
+    break;
+  case '-':
+    playback_volume(player.volume - 5);
+    break;
+  case 'l':
+    toggle_local(app);
+    break;
+  case 'x':
+    stop_track(app);
+    break;
+  case 'q':
+    term_stop();
+    break;
+  case '/':
+    search_begin_edit(&app->search);
+    break;
+  case 9:
+    views_cycle(&app->views);
+    break;
+  case 13:
+  case 10:
+    if (selected)
+      play_selection(app, selected);
+    break;
+  case 's':
+    if (selected)
+      set_saved(app, *selected,
+                app_saved_index(app, selected) == app->saved.count);
+    break;
+  }
+}
+
+void app_start(App *app, bool start_local) {
+  srand((unsigned)time(NULL) ^ (unsigned)getpid());
+  if (!state_load(&app->queue, &app->saved))
+    strcpy(app->notice, "Could not restore all queue or saved entries");
+  app->session.volume = player.volume;
+  if (!session_load(&app->session))
+    strcpy(app->notice, "Cannot restore ~/.cache/ytm/state");
+  player.volume = app->session.volume;
+  app->order.shuffle = app->session.shuffle;
+  app->order.repeat = app->session.repeat;
+  queue_bus_init(&app->queue, &app->order, &app->saved, app, bus_command,
+                 bus_download);
+  mpris_init(&app->order, app, mpris_next, mpris_previous, mpris_pause,
+             mpris_stop_cb);
+  if (!app->search.results.count && *app->session.track.id) {
+    size_t i = queue_find(&app->queue, app->session.track.id);
+    if (i < app->queue.count)
+      app->pos[QUEUE] = i;
+    order_play(&app->order, &app->session.track);
+    playback_restore(&app->session.track, app->session.ms, app->session.total);
+    mpris_set_track(&app->session.track);
+  }
+  if (app->search.results.count)
+    start_autoplay(app, &app->search.results.tracks[0], false);
+  else if (start_local)
+    toggle_local(app);
+  else if (*app->search.query)
+    run_search(app);
+  else if (playback_current())
+    views_queue(&app->views);
+  else
+    app->search.editing = true;
+}
+
+static bool poll_playback(App *app) {
+  bool finished;
+  enum SaveStatus status;
+  if (!playback_poll(app->notice, sizeof app->notice, &finished, &status))
+    return false;
+  if (status != SAVE_NONE) {
+    queue_bus_download_done(
+        status == SAVE_OK ? NULL : QUEUE_INTERFACE ".Error.DownloadFailed");
+    if (status == SAVE_OK)
+      refresh_local(app);
+  }
+  const Track *now = playback_current();
+  if (now) {
+    mpris_set_track(now);
+    if (app_saved_index(app, now) < app->saved.count)
+      set_saved(app, *now, true);
+    // Cache hits skip the player request that resolves --video metadata.
+    size_t i = queue_find(&app->queue, now->id);
+    if (i < app->queue.count && memcmp(&app->queue.tracks[i], now, sizeof *now)) {
+      app->queue.tracks[i] = *now;
+      store_queue(app);
+    }
+  } else if (!playback_active())
+    mpris_stop();
+  if (finished) {
+    app->session.ms = 0;
+    app_checkpoint(app, true);
+    size_t i = queue_find(&app->queue, app->order.current);
+    if (app->order.repeat == REPEAT_ONE && i < app->queue.count)
+      play_entry(app, i);
+    else
+      advance_track(app);
+  }
+  return true;
+}
+
+static bool poll_up_next(App *app) {
+  Watch *loaded = calloc(1, sizeof *loaded);
+  if (!loaded || !watch_poll(loaded)) {
+    free(loaded);
+    return false;
+  }
+  if (!strcmp(loaded->id, app->watch_seed)) {
+    queue_append(&app->queue, &loaded->queue, '*');
+    queue_append(&app->queue, &loaded->recommended, '~');
+    store_queue(app);
+    if (app->waiting && !playback_active())
+      advance_track(app);
+    else if (*loaded->error)
+      snprintf(app->notice, sizeof app->notice, "Up next queue: %.200s",
+               loaded->error);
+  }
+  watch_free(loaded);
+  free(loaded);
+  return true;
+}
+
+static bool poll_remote_controls(const App *app) {
+  bool can_play = *app->session.track.id || app->queue.count ||
+                  playback_current();
+  bool wrap = app->order.repeat == REPEAT_ALL;
+  bool can_next =
+      order_next(&app->queue, &app->order, wrap, false) < app->queue.count ||
+      watch_pending();
+  bool can_previous =
+      order_previous(&app->queue, (Order *)&app->order, false) <
+      app->queue.count;
+  return mpris_poll(can_play, can_next, can_previous);
+}
+
+bool app_poll(App *app) {
+  // Poll every source even when another has already requested a redraw.
+  bool dirty = false;
+  if (poll_playback(app))
+    dirty = true;
+  if (poll_up_next(app))
+    dirty = true;
+  if (lyrics_poll_state(&app->lyrics))
+    dirty = true;
+  if (poll_remote_controls(app))
+    dirty = true;
+  app_checkpoint(app, false);
+  return dirty;
+}
+
+void app_close(App *app) {
+  app_checkpoint(app, true);
+  download_cancel();
+  playback_stop();
+  mpris_close();
+  watch_cancel();
+  lyrics_free(&app->lyrics);
+}
