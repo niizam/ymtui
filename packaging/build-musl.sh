@@ -67,8 +67,15 @@ curl -fsSL --retry 3 "https://musl.libc.org/releases/musl-$musl.tar.gz" -o "$wor
 tar -xzOf "$work/musl-for-license.tar.gz" "musl-$musl/COPYRIGHT" > "$binary/licenses/MUSL"
 printf '%s\n' "MUSL https://musl.libc.org/releases/musl-$musl.tar.gz (COPYRIGHT)" >> "$binary/LICENSE-SOURCES.txt"
 # Ship a separate companion archive so the ready-to-run binary stays small.
-cp ./*.o "$relink/objects/"
-rm -f "$relink/objects/test.o"
+# Use the application's own object list, not the objects built by make check.
+# Also works when rebuilding older tags with the current packaging workflow.
+make -s -f Makefile -f - release-objects > "$work/objects.list" <<'MAKEFILE'
+release-objects:
+	@printf '%s\n' $(OBJECTS)
+MAKEFILE
+while IFS= read -r object; do
+  cp "$object" "$relink/objects/"
+done < "$work/objects.list"
 for l in curl asound opus; do cp "$prefix/lib/lib$l.a" "$relink/lib/"; done
 for l in nghttp2 ssl crypto zstd brotlidec brotlicommon z; do cp "/usr/lib/lib$l.a" "$relink/lib/"; done
 cp "$work/opus.tar.gz" "$work/alsa.tar.bz2" "$work/curl.tar.xz" "$relink/sources/"
