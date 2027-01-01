@@ -112,7 +112,7 @@ static int draw_search_bar(const App *app) {
   term_style(t, TERM_ACCENT);
   fputs(" / ", stdout);
   const char *text = app->search.editing ? app->search.draft : view_title(app);
-  char context[1100];
+  char context[1544];
   const CatalogPage *cp = catalog_current(app);
   if (!app->search.editing && app->views.current == CATALOG && cp) {
     snprintf(context, sizeof context, "%.511s / %.511s%s%.200s",
@@ -373,7 +373,7 @@ static void draw_footer(const App *app, List v, size_t cur) {
   const Term *t = &app->term;
   const Track *selected = v.count ? &v.tracks[cur] : NULL;
   const Track *now = playback_current();
-  char summary[1100], count[40];
+  char summary[1544], count[40];
   term_line(t, t->rows - 5);
   rule(t, t->cols - 1);
   const CatalogPage *cp = catalog_current(app);
@@ -474,11 +474,9 @@ static void draw_footer(const App *app, List v, size_t cur) {
                                          {"H", "hidden"},   {"h", "restore"},
                                          {"u", "refresh"},  {"B", "back"}};
 
-  static const Hint catalog_tracks[] = {{"Enter", "play"},
-                                        {"v", "browse"},
-                                        {"i", "artist"},
-                                        {"B", "back"},
-                                        {"A", "playlist"}};
+  static const Hint catalog_tracks[] = {{"Enter", "play"}, {"v", "browse"},
+                                        {"i", "artist"},   {"o", "album"},
+                                        {"B", "back"},     {"A", "playlist"}};
   static const Hint album_tracks[] = {{"Enter", "play"},
                                       {"C", "save album"},
                                       {"v", "browse"},

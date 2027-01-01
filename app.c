@@ -121,9 +121,24 @@ void app_checkpoint(App *app, bool force) {
     strcpy(app->notice, "Cannot write ~/.cache/ytm/state");
 }
 
+static const Playlist *sequence_playlist(const App *app) {
+  return playlist_get_const(&app->playlists, app->sequence.playlist_id);
+}
+
+static void cancel_sequence(App *app) {
+  recommend_cancel();
+  sequence_free(&app->sequence);
+}
+
+static bool sequence_track_hidden(const App *app, const char *id) {
+  const Playlist *p = sequence_playlist(app);
+  return sequence_active(&app->sequence) && p && playlist_hidden(p, id);
+}
+
 static void open_song(App *app, const Track *t, int ms, bool local_only) {
   app->waiting = false;
   order_play(&app->order, t);
+  sequence_played(&app->sequence, t->id);
   if (lyrics_select(&app->lyrics, t->id))
     app->pos[LYRICS] = 0;
   mpris_stop();
@@ -150,6 +165,7 @@ static bool remove_entry(App *app, size_t i) {
     app->order.gap--;
   if (!strcmp(app->order.priority, app->queue.tracks[i].id))
     *app->order.priority = 0;
+  sequence_removed(&app->sequence, app->queue.tracks[i].id);
   queue_remove(&app->queue, i);
   if (app->pos[QUEUE] && app->pos[QUEUE] >= app->queue.count)
     app->pos[QUEUE]--;
@@ -195,6 +211,10 @@ static const char *enqueue_track(App *app, Track t, bool first) {
 static void play_entry(App *app, size_t i) {
   if (i >= app->queue.count)
     return;
+  if (sequence_track_hidden(app, app->queue.tracks[i].id)) {
+    strcpy(app->notice, "Selected track is hidden");
+    return;
+  }
   app->pos[QUEUE] = i;
   open_song(app, &app->queue.tracks[i], 0, false);
 }
@@ -209,6 +229,7 @@ static bool move_entry(App *app, size_t from, size_t to) {
 }
 
 static bool clear_queue(App *app) {
+  cancel_sequence(app);
   app->queue.count = app->pos[QUEUE] = 0;
   app->order =
       (Order){.shuffle = app->order.shuffle, .repeat = app->order.repeat};
@@ -280,6 +301,7 @@ static const char *set_saved(App *app, Track t, bool keep) {
 }
 
 static void start_autoplay(App *app, const Track *t, bool local_only) {
+  cancel_sequence(app);
   bool pick = false;
   for (size_t i = app->queue.count; i > 0; i--) {
     bool match = !strcmp(app->queue.tracks[i - 1].id, t->id);
@@ -297,6 +319,53 @@ static void start_autoplay(App *app, const Track *t, bool local_only) {
   store_queue(app);
   watch_start(t->id);
   open_song(app, t, 0, local_only);
+}
+
+static const char *play_tracks(App *app, const Track *tracks, size_t count,
+                               size_t index, const Playlist *playlist) {
+  Sequence draft;
+  size_t selected;
+  const char *error =
+      sequence_prepare(&draft, tracks, count, index, playlist, &selected);
+  if (error)
+    return error;
+  Queue *next = calloc(1, sizeof *next);
+  if (!next) {
+    sequence_free(&draft);
+    return "Cannot allocate playlist queue";
+  }
+  size_t row = sequence_seed(&draft, next, selected, playlist);
+  if (row >= next->count || !state_store(next, NULL)) {
+    sequence_free(&draft);
+    free(next);
+    return "Cannot save playlist queue";
+  }
+  // Commit the staged queue before changing playback or cancelling previous
+  // work. A failed allocation/store leaves the existing playback unchanged.
+  cancel_sequence(app);
+  watch_queue_cancel();
+  *app->watch_seed = 0;
+  app->waiting = false;
+  app->sequence = draft;
+  app->queue = *next;
+  free(next);
+  app->order =
+      (Order){.shuffle = app->order.shuffle, .repeat = app->order.repeat};
+  queue_bus_changed();
+  play_entry(app, row);
+  return playback_active() ? NULL : "Cannot start playlist playback";
+}
+
+const char *app_play_tracks(App *app, const Track *tracks, size_t count,
+                            size_t index) {
+  return play_tracks(app, tracks, count, index, NULL);
+}
+
+const char *app_play_playlist(App *app, PlaylistId id, size_t physical_index) {
+  const Playlist *p = playlist_get_const(&app->playlists, id);
+  if (!p)
+    return "Playlist not found";
+  return play_tracks(app, p->tracks, p->count, physical_index, p);
 }
 
 static const char *bus_download(void *ctx, const Track *t, const char *dir,
@@ -350,6 +419,9 @@ static const char *bus_command(void *ctx, enum QueueAction action,
     }
     break;
   }
+  if (from < app->queue.count &&
+      sequence_track_hidden(app, app->queue.tracks[from].id))
+    return QUEUE_INTERFACE ".Error.Hidden";
   *app->order.priority = 0;
   play_entry(app, from);
   return playback_active() ? NULL : QUEUE_INTERFACE ".Error.Playback";
@@ -361,10 +433,40 @@ static void play_selection(App *app, const Track *selected) {
     play_entry(app, app->pos[QUEUE]);
     return;
   }
+  if (app->views.current == PLAYLISTS) {
+    const Playlist *p = app_playlist(app);
+    const char *error =
+        p ? app_play_playlist(
+                app, p->id, app_playlist_physical(app, p, app->pos[PLAYLISTS]))
+          : "Playlist not found";
+    if (error)
+      snprintf(app->notice, sizeof app->notice, "%s", error);
+    return;
+  }
+  if (app->views.current == CATALOG) {
+    const CatalogPage *p = catalog_current(app);
+    if (p && (p->kind == BROWSE_ALBUM || p->kind == BROWSE_PLAYLIST)) {
+      const char *error = app_play_tracks(app, p->result.tracks,
+                                          p->result.count, app->pos[CATALOG]);
+      if (error)
+        snprintf(app->notice, sizeof app->notice, "%s", error);
+      return;
+    }
+  }
   start_autoplay(app, selected, app->views.current == LOCAL);
 }
 
+static void prune_hidden_queue(App *app) {
+  if (!sequence_prune_hidden(&app->sequence, &app->queue, &app->order,
+                             sequence_playlist(app)))
+    return;
+  if (app->pos[QUEUE] >= app->queue.count)
+    app->pos[QUEUE] = app->queue.count ? app->queue.count - 1 : 0;
+  store_queue(app);
+}
+
 static void previous_track(App *app) {
+  prune_hidden_queue(app);
   size_t i = order_previous(&app->queue, &app->order, true);
   if (i < app->queue.count)
     play_entry(app, i);
@@ -372,8 +474,69 @@ static void previous_track(App *app) {
     strcpy(app->notice, "No previous song");
 }
 
+static void wait_recommendations(App *app) {
+  // Like the existing radio path, mark a user/natural skip as waiting instead
+  // of playing something unrelated. The worker is only started at exhaustion.
+  if (!app->sequence.waiting) {
+    playback_stop();
+    mpris_stop();
+    app->sequence.waiting = true;
+  }
+}
+
+static void advance_sequence(App *app) {
+  Sequence *s = &app->sequence;
+  const Playlist *p = sequence_playlist(app);
+  if (sequence_refill(s, &app->queue, &app->order, p)) {
+    store_queue(app);
+    size_t i = order_next(&app->queue, &app->order, false, true);
+    if (i < app->queue.count) {
+      play_entry(app, i);
+      return;
+    }
+  }
+  if (app->order.repeat == REPEAT_ALL) {
+    // If repeat was enabled while a recommendation lookup was outstanding,
+    // cancel that lookup; repeat the original playlist instead.
+    if (s->pending) {
+      recommend_cancel();
+      sequence_failed(s);
+    }
+    size_t i = sequence_repeat(s, &app->queue, &app->order, p);
+    if (i < app->queue.count) {
+      if (app->order.shuffle)
+        i = order_next(&app->queue, &app->order, false, true);
+      store_queue(app);
+      play_entry(app, i);
+      return;
+    }
+  } else if (app->order.repeat == REPEAT_OFF) {
+    if (s->pending) {
+      wait_recommendations(app);
+      return;
+    }
+    if (sequence_can_recommend(s, app->order.current)) {
+      sequence_request(s, app->order.current);
+      if (recommend_start(s->seed)) {
+        wait_recommendations(app);
+        return;
+      }
+      sequence_failed(s);
+    }
+  }
+  strcpy(app->notice, "End of playlist");
+}
+
 static void advance_track(App *app) {
+  prune_hidden_queue(app);
   size_t i = order_next(&app->queue, &app->order, false, true);
+  if (sequence_active(&app->sequence)) {
+    if (i < app->queue.count)
+      play_entry(app, i);
+    else
+      advance_sequence(app);
+    return;
+  }
   if (i == app->queue.count && watch_pending()) {
     playback_stop();
     mpris_stop();
@@ -410,6 +573,7 @@ static void set_paused(App *app, bool pause) {
 }
 
 static void stop_track(App *app) {
+  cancel_sequence(app);
   strcpy(app->notice, "Stopped");
   app_checkpoint(app, true);
   playback_stop();
@@ -819,7 +983,8 @@ static bool poll_playback(App *app) {
     app->session.ms = 0;
     app_checkpoint(app, true);
     size_t i = queue_find(&app->queue, app->order.current);
-    if (app->order.repeat == REPEAT_ONE && i < app->queue.count)
+    if (app->order.repeat == REPEAT_ONE && i < app->queue.count &&
+        !sequence_track_hidden(app, app->order.current))
       play_entry(app, i);
     else
       advance_track(app);
@@ -848,13 +1013,54 @@ static bool poll_up_next(App *app) {
   return true;
 }
 
+static bool poll_recommendations(App *app) {
+  Sequence *s = &app->sequence;
+  if (!s->pending)
+    return false;
+  bool resume = s->waiting && !playback_active();
+  if (app->order.repeat != REPEAT_OFF) {
+    recommend_cancel();
+    sequence_failed(s);
+    if (resume) {
+      size_t i = queue_find(&app->queue, app->order.current);
+      if (app->order.repeat == REPEAT_ONE && i < app->queue.count &&
+          !sequence_track_hidden(app, app->order.current))
+        play_entry(app, i);
+      else
+        advance_track(app);
+    }
+    return true;
+  }
+  Watch *result = calloc(1, sizeof *result);
+  if (!result || !recommend_poll(result)) {
+    free(result);
+    return false;
+  }
+  // A queue selection/previous command may already have started playback.
+  // open_song clears waiting, so a late result cannot interrupt that song.
+  s->waiting = false;
+  if (sequence_recommend(s, &app->queue, &app->order, result,
+                         sequence_playlist(app)))
+    store_queue(app);
+  if (resume)
+    advance_track(app);
+  watch_free(result);
+  free(result);
+  return true;
+}
+
 static bool poll_remote_controls(const App *app) {
   bool can_play =
       *app->session.track.id || app->queue.count || playback_current();
   bool wrap = app->order.repeat == REPEAT_ALL;
   bool can_next =
       order_next(&app->queue, &app->order, wrap, false) < app->queue.count ||
-      watch_pending();
+      watch_pending() ||
+      (sequence_active(&app->sequence) &&
+       (app->sequence.next < app->sequence.count ||
+        (app->order.repeat == REPEAT_OFF &&
+         (app->sequence.pending ||
+          sequence_can_recommend(&app->sequence, app->order.current)))));
   bool can_previous = order_previous(&app->queue, (Order *)&app->order, false) <
                       app->queue.count;
   return mpris_poll(can_play, can_next, can_previous);
@@ -868,6 +1074,8 @@ bool app_poll(App *app) {
   if (poll_metadata(app))
     dirty = true;
   if (poll_up_next(app))
+    dirty = true;
+  if (poll_recommendations(app))
     dirty = true;
   if (lyrics_poll_state(&app->lyrics))
     dirty = true;
@@ -883,6 +1091,7 @@ void app_close(App *app) {
   playback_stop();
   mpris_close();
   watch_cancel();
+  cancel_sequence(app);
   lyrics_free(&app->lyrics);
   browse_cancel();
   catalog_free(&app->catalog);

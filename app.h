@@ -7,6 +7,7 @@
 #include "lyrics.h"
 #include "playlist_ui.h"
 #include "search.h"
+#include "sequence.h"
 #include "state.h"
 #include "term.h"
 #include "views.h"
@@ -26,6 +27,7 @@ typedef struct App {
   Results saved, local;
   Queue queue;
   Order order;
+  Sequence sequence;
   Views views;
   size_t pos[VIEW_COUNT];
   PlaylistSet playlists;
@@ -54,6 +56,9 @@ typedef struct App {
 } App;
 
 List app_view(App *app);
+const char *app_play_playlist(App *app, PlaylistId id, size_t physical_index);
+const char *app_play_tracks(App *app, const Track *tracks, size_t count,
+                            size_t index);
 const char *app_import_playlist(App *app, const char *input);
 const char *app_refresh_playlist(App *app, PlaylistId id);
 const char *app_browse_page(App *app, enum BrowseKind kind, const char *id,

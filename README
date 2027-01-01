@@ -58,11 +58,21 @@ Playlists
   rename it, r or Delete to delete it (confirm with y), and Enter to open
   it. Press A on a track in Songs, Saved, Local, Queue or a playlist to
   choose a playlist or create one. In a playlist, use r or Delete to
-  remove the selected track, J/K to reorder, Enter to play that track,
-  and B or Esc to return to your playlist directory. Enter retains the
-  normal selected-song playback behavior. Playlist entries can repeat a
-  song. Playlist names must be unique; the library supports up to 64
-  playlists, 2000 entries per playlist and 8000 entries across all lists.
+  remove the selected track, J/K to reorder, Enter to play the playlist
+  from that track, and B or Esc to return to your playlist directory.
+  Playback uses an in-memory list snapshot, materializing successive queue
+  windows so large playlists continue in order. Queue navigation is by
+  video ID, so duplicate entries play once per cycle. With repeat off, the
+  player lazily looks up up to five randomly sampled related tracks only
+  when the list runs out, excluding original/hidden and recent queue IDs.
+  Failed/empty lookups are not retried in the same playback session.
+  Repeat one/all keep repeating the track/list instead. Shuffle applies to
+  the active queue window. Previous retains the most recent 16 played tracks
+  when a new window is needed. The existing queue
+  and playback position restore on restart; the unmaterialized snapshot
+  does not persist. Playlist entries can repeat a song. Playlist names must
+  be unique; the library supports up to 64 playlists, 2000 entries per
+  playlist and 8000 entries across all lists.
   Each successful edit is saved to ~/.cache/ytm/playlists immediately;
   a failed save leaves the previous library intact.
 
@@ -115,5 +125,6 @@ Album playlists
   o opens the selected track's album using its album browse reference.
   O accepts an MPRE album ID or OLAK5uy_ album playlist URL/ID. Albums in
   artist pages are also selectable. Album tracks retain server order.
+  Enter plays the album in order (or with the selected shuffle mode).
   C saves the complete loaded album as an editable local playlist, with
   a unique local name; nothing is changed on YouTube Music.
