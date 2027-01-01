@@ -1,0 +1,80 @@
+#include "../app.h"
+#include "../ui.h"
+#include <assert.h>
+#include <locale.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static BrowseResult artist(void) {
+  BrowseResult result = {0};
+  strcpy(result.id, "UCsynthetic");
+  strcpy(result.title, "Synthetic Artist");
+  strcpy(result.subtitle, "Monthly audience: 42");
+  strcpy(result.description, "Synthetic artist biography.\nA second paragraph "
+                             "with enough text to wrap in a small terminal.");
+  result.tracks = calloc(2, sizeof *result.tracks);
+  result.links = calloc(2, sizeof *result.links);
+  assert(result.tracks && result.links);
+  result.count = result.link_count = 2;
+  strcpy(result.tracks[0].id, "seed0000001");
+  strcpy(result.tracks[0].title, "Synthetic track one");
+  strcpy(result.tracks[1].id, "seed0000002");
+  strcpy(result.tracks[1].title, "Synthetic track two");
+  strcpy(result.links[0].id, "MPREsynthetic");
+  strcpy(result.links[0].title, "Synthetic Album");
+  strcpy(result.links[0].section, "Albums");
+  result.links[0].kind = BROWSE_ALBUM;
+  strcpy(result.links[1].id, "VLPLsynthetic");
+  strcpy(result.links[1].title, "Show all");
+  strcpy(result.links[1].section, "Top songs");
+  result.links[1].kind = BROWSE_SECTION;
+  return result;
+}
+
+int main(int argc, char **argv) {
+  setlocale(LC_CTYPE, "");
+  App *app = calloc(1, sizeof *app);
+  assert(app);
+  app->term = (Term){.rows = 24, .cols = 80, .page = 15, .unicode = true};
+  app->views.current = SAVED;
+  BrowseResult r = artist();
+  catalog_accept(app, &r, BROWSE_ARTIST, NULL);
+  assert(!r.tracks && !r.links && app->views.current == CATALOG);
+  assert(app_view(app).count == 2 && app->catalog.back == SAVED);
+  if (argc > 1) {
+    if (!strcmp(argv[1], "--links"))
+      catalog_key(app, 'v');
+    else if (!strcmp(argv[1], "--about")) {
+      catalog_key(app, 'v');
+      catalog_key(app, 'v');
+    }
+    ui_draw(app);
+  } else {
+    assert(catalog_key(app, 'v') &&
+           catalog_current(app)->mode == CATALOG_LINKS);
+    assert(catalog_count(app) == 2 && app_view(app).count == 0);
+    assert(catalog_key(app, 'j') && app->pos[CATALOG] == 1);
+    assert(catalog_key(app, 'v') &&
+           catalog_current(app)->mode == CATALOG_ABOUT);
+    assert(catalog_count(app) >= 2);
+    assert(catalog_key(app, 'v') &&
+           catalog_current(app)->mode == CATALOG_TRACKS);
+    app->pos[CATALOG] = 1;
+    BrowseResult child = {0};
+    strcpy(child.id, "MPREsynthetic");
+    catalog_accept(app, &child, BROWSE_ALBUM, "Synthetic Album");
+    assert(app->catalog.depth == 2 &&
+           !strcmp(catalog_current(app)->result.title, "Synthetic Album"));
+    assert(catalog_key(app, 27) && app->catalog.depth == 1 &&
+           app->pos[CATALOG] == 1);
+    assert(catalog_key(app, 27) && app->views.current == SAVED &&
+           !app->catalog.depth);
+    r = artist();
+    catalog_accept(app, &r, BROWSE_ARTIST, NULL);
+    assert(catalog_key(app, 9) && app->views.current == SAVED);
+    puts("catalog view tests passed");
+  }
+  catalog_free(&app->catalog);
+  free(app);
+}

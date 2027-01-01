@@ -52,6 +52,12 @@ size_t app_playlist_physical(const App *app, const Playlist *p, size_t index) {
 List app_view(App *app) {
   if (app->views.current == PLAYLISTS)
     return visible_playlist(app, app_playlist(app));
+  if (app->views.current == CATALOG) {
+    CatalogPage *p = catalog_page(app);
+    return p && p->mode == CATALOG_TRACKS
+               ? (List){p->result.tracks, p->result.count}
+               : (List){0};
+  }
   if (app->views.current == QUEUE)
     return (List){app->queue.tracks, app->queue.count};
   if (app->views.current == LYRICS)
@@ -499,6 +505,8 @@ void app_input(App *app, int c) {
     return;
   }
 
+  if (catalog_key(app, c))
+    return;
   if (playlist_directory(app) && playlist_ui_key(app, c, NULL))
     return;
   List list = app_view(app);
@@ -516,6 +524,19 @@ void app_input(App *app, int c) {
   if (playlist_ui_key(app, c, selected))
     return;
   switch (c) {
+  case 'i':
+    if (selected && *selected->artist_id) {
+      const char *error = app_browse_page(
+          app, BROWSE_ARTIST, selected->artist_id, NULL, selected->artists);
+      if (error)
+        snprintf(app->notice, sizeof app->notice, "%s", error);
+    } else
+      strcpy(app->notice,
+             "Artist reference unavailable; I opens an artist by ID");
+    break;
+  case 'I':
+    playlist_prompt(app, PL_DIALOG_ARTIST, NULL);
+    break;
   case '?':
     app->help = true;
     app->help_top = 0;
@@ -693,6 +714,21 @@ const char *app_refresh_playlist(App *app, PlaylistId id) {
   return NULL;
 }
 
+const char *app_browse_page(App *app, enum BrowseKind kind, const char *id,
+                            const char *params, const char *title) {
+  if (app->metadata_action != META_NONE || browse_pending())
+    return "Metadata request already running";
+  if (!browse_start(kind, id, params))
+    return "Invalid browse reference or lookup unavailable";
+  app->metadata_action = META_VISIT;
+  app->metadata_kind = kind;
+  snprintf(app->metadata_title, sizeof app->metadata_title, "%s",
+           title ? title : "");
+  snprintf(app->notice, sizeof app->notice, "Loading %s metadata...",
+           catalog_kind_name(kind));
+  return NULL;
+}
+
 static bool poll_metadata(App *app) {
   BrowseResult result = {0};
   if (app->metadata_action == META_NONE || !browse_poll(&result))
@@ -702,6 +738,16 @@ static bool poll_metadata(App *app) {
   app->metadata_action = META_NONE;
   app->metadata_playlist = 0;
   const char *error = *result.error ? result.error : NULL;
+  if (action == META_VISIT) {
+    if (error)
+      snprintf(app->notice, sizeof app->notice, "%s", error);
+    else {
+      catalog_accept(app, &result, app->metadata_kind, app->metadata_title);
+      *app->notice = 0;
+    }
+    browse_free(&result);
+    return true;
+  }
   if (!error) {
     if (action == META_IMPORT)
       error = playlist_snapshot(&app->playlists, result.title, result.id,
@@ -819,6 +865,7 @@ void app_close(App *app) {
   watch_cancel();
   lyrics_free(&app->lyrics);
   browse_cancel();
+  catalog_free(&app->catalog);
   free(app->playlist_filtered);
   playlist_free(&app->playlists);
 }

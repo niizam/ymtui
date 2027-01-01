@@ -24,7 +24,7 @@ all: ymtui
 .c.o:
 	$(COMPILE) $<
 
-main.o app.o ui.o search.o dialog.o lyrics.o engine.o playback.o mpris.o test.o audio.o watch.o state.o order.o queue_bus.o playlist.o playlist_ui.o browse.o browse_test.o: engine.h
+main.o app.o ui.o search.o dialog.o lyrics.o engine.o playback.o mpris.o test.o audio.o watch.o state.o order.o queue_bus.o playlist.o playlist_ui.o browse.o browse_test.o catalog.o: engine.h
 app.o engine.o watch.o state.o order.o queue_bus.o: tracks.h
 app.o ui.o dialog.o playback.o audio.o mpris.o queue_bus.o: playback.h
 app.o ui.o lyrics.o watch.o test.o state.o order.o mpris.o queue_bus.o playback.o: watch.h
@@ -38,18 +38,21 @@ main.o app.o ui.o dialog.o lyrics.o search.o term.o test.o: term.h
 main.o app.o ui.o search.o test.o: search.h
 app.o ui.o dialog.o: dialog.h
 app.o ui.o lyrics.o test.o: lyrics.h
-main.o app.o ui.o playlist_ui.o: app.h
+main.o app.o ui.o playlist_ui.o catalog.o: app.h
 main.o app.o ui.o playlist_ui.o test.o playlist.o: playlist.h
 main.o app.o ui.o playlist_ui.o: playlist_ui.h
 playlist_ui.o: term.h views.h search.h lyrics.h state.h dialog.h watch.h
 main.o ui.o: ui.h
 engine.o playback.o json.o test.o state.o watch.o roman.o playlist.o browse.o browse_test.o: json.h
 engine.o playback.o roman.o watch.o browse.o: http_buffer.h
-main.o app.o ui.o playlist_ui.o browse.o browse_test.o: browse.h
+main.o app.o ui.o playlist_ui.o browse.o browse_test.o catalog.o: browse.h
+main.o app.o ui.o playlist_ui.o catalog.o: catalog.h
+catalog.o: term.h views.h
 json.o: vendor/hojson.h
 output.o audio.o: output.h vendor/miniaudio.h
 
-OBJECTS = main.o app.o ui.o term.o search.o dialog.o lyrics.o engine.o playback.o mpris.o audio.o output.o bus.o queue_bus.o json.o watch.o roman.o order.o state.o playlist.o playlist_ui.o browse.o
+OBJECTS = main.o $(CORE_OBJECTS)
+CORE_OBJECTS = app.o ui.o term.o search.o dialog.o lyrics.o engine.o playback.o mpris.o audio.o output.o bus.o queue_bus.o json.o watch.o roman.o order.o state.o playlist.o playlist_ui.o browse.o catalog.o
 
 ymtui: $(OBJECTS)
 	$(LINK) -o $@ $(OBJECTS) $(LDLIBS) -lopus -lm $(DL_LIBS_$(SYSTEM)) -pthread
@@ -62,9 +65,16 @@ test_engine: $(TEST_OBJECTS)
 test_browse: browse_test.o browse.o engine.o json.o
 	$(LINK) -o $@ browse_test.o browse.o engine.o json.o $(LDLIBS)
 
-check: test_engine test_browse
+tests/test_catalog.o: tests/test_catalog.c app.h catalog.h browse.h
+	$(COMPILE) -o $@ tests/test_catalog.c
+
+test_catalog: tests/test_catalog.o $(CORE_OBJECTS)
+	$(LINK) -o $@ tests/test_catalog.o $(CORE_OBJECTS) $(LDLIBS) -lopus -lm $(DL_LIBS_$(SYSTEM)) -pthread
+
+check: test_engine test_browse test_catalog
 	./test_engine
 	./test_browse
+	./test_catalog
 
 tests/test_dbus.o: tests/test_dbus.c tests/proc.h bus.h
 	$(COMPILE) -o $@ tests/test_dbus.c
@@ -82,4 +92,4 @@ install: ymtui
 	cp ymtui "$(DESTDIR)$(PREFIX)/bin/ymtui"
 
 clean:
-	rm -f ymtui test_engine test_browse browse_test.o tests/test_dbus $(OBJECTS) test.o tests/test_dbus.o tests/proc.o
+	rm -f ymtui test_engine test_browse test_catalog browse_test.o tests/test_catalog.o tests/test_dbus $(OBJECTS) test.o tests/test_dbus.o tests/proc.o

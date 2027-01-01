@@ -102,7 +102,9 @@ static bool edit_input(PlaylistDialog *d, int key) {
   default:
     if (key >= 32 && key < 256) {
       size_t capacity =
-          d->mode == PL_DIALOG_IMPORT ? sizeof d->input : PLAYLIST_NAME_SIZE;
+          (d->mode == PL_DIALOG_IMPORT || d->mode == PL_DIALOG_ARTIST)
+              ? sizeof d->input
+              : PLAYLIST_NAME_SIZE;
       if (n + 1 >= capacity) {
         strcpy(d->error, "Input is too long");
         return false;
@@ -162,12 +164,15 @@ bool playlist_dialog_key(App *app, int key) {
     if (!error)
       notice(app, NULL, "Added to playlist");
     break;
+  case PL_DIALOG_ARTIST:
   case PL_DIALOG_IMPORT:
     if (!enter) {
       edit_input(d, key);
       return true;
     }
-    error = app_import_playlist(app, d->input);
+    error = d->mode == PL_DIALOG_ARTIST
+                ? app_browse_page(app, BROWSE_ARTIST, d->input, NULL, NULL)
+                : app_import_playlist(app, d->input);
     break;
   case PL_DIALOG_CREATE:
   case PL_DIALOG_CREATE_ADD:
@@ -382,6 +387,7 @@ void playlist_dialog_draw(const App *app) {
   bool erase = d->mode == PL_DIALOG_DELETE;
   bool edit = !choose && !erase;
   bool importing = d->mode == PL_DIALOG_IMPORT;
+  bool artist = d->mode == PL_DIALOG_ARTIST;
   const char *title = choose                            ? "ADD TO PLAYLIST"
                       : erase                           ? "DELETE PLAYLIST?"
                       : d->mode == PL_DIALOG_RENAME     ? "RENAME PLAYLIST"
@@ -389,6 +395,8 @@ void playlist_dialog_draw(const App *app) {
                                                         : "NEW PLAYLIST";
   if (importing)
     title = "IMPORT YOUTUBE PLAYLIST";
+  else if (artist)
+    title = "OPEN ARTIST";
   size_t first = d->choice / 4 * 4;
   int caret = left + 2;
   for (int row = 0; row < 9; row++) {
@@ -422,7 +430,9 @@ void playlist_dialog_draw(const App *app) {
       if (row == 3 && erase)
         label = "All playlist entries will be removed.";
       if (row == 3 && edit)
-        label = importing ? "YouTube playlist URL or list ID" : "Name";
+        label = importing ? "YouTube playlist URL or list ID"
+                : artist  ? "Channel ID, @handle or artist URL"
+                          : "Name";
       if (row == 2 && d->mode == PL_DIALOG_CREATE_ADD)
         label = d->track.title;
       if (row == 6)
@@ -434,6 +444,7 @@ void playlist_dialog_draw(const App *app) {
         label = erase       ? "y Delete   n/Esc Cancel"
                 : choose    ? "j/k Select  Enter Add  Esc Cancel"
                 : importing ? "Enter Import   Esc Cancel"
+                : artist    ? "Enter Open   Esc Cancel"
                             : "Enter Save   Esc Cancel";
       term_fit(t, label, w - 4);
     }

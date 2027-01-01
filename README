@@ -98,3 +98,13 @@ Imported playlists
   may be renamed and the local import may be deleted. Imports are limited to
   2,000 entries per playlist and 8,000 total; oversize imports are rejected,
   never silently truncated.
+
+
+Artist pages
+
+  i opens the selected track's artist when a browse ID is available.
+  I opens an artist by channel ID, @handle or supported artist URL.
+  The artist page displays tracks, albums/releases, more-section links
+  and the available About metadata. v cycles those panes; Enter opens a
+  selected browse link, B/Esc goes back, and Tab returns to the prior view.
+  Metadata requests are asynchronous; Esc cancels a pending page lookup.

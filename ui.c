@@ -35,6 +35,20 @@ static void draw_tabs(const App *app) {
   term_style(t, TERM_ACCENT);
   fputs(t->unicode ? " ◆ ymtui " : " * ymtui ", stdout);
   term_style(t, TERM_RESET);
+  if (app->views.current == CATALOG) {
+    const CatalogPage *p = catalog_current(app);
+    badge(t, p ? catalog_kind_name(p->kind) : "Catalog", true);
+    if (p) {
+      label(t, catalog_mode_name(p->mode), 9);
+      if (t->cols >= 64)
+        label(t, "v switch / Esc back", 20);
+    }
+    if (t->cols >= 50) {
+      at(1, t->cols - 7);
+      label(t, "? help", 7);
+    }
+    return;
+  }
   int used = 9;
   static const enum View tabs[] = {SONGS,     SAVED, LOCAL,
                                    PLAYLISTS, QUEUE, LYRICS};
@@ -80,6 +94,10 @@ static const char *view_title(const App *app) {
     const Playlist *p = app_playlist(app);
     return p ? p->name : "Your playlists";
   }
+  case CATALOG: {
+    const CatalogPage *p = catalog_current(app);
+    return p ? p->result.title : "Catalog";
+  }
   case VIEW_COUNT:
     break;
   case SONGS:
@@ -94,7 +112,13 @@ static int draw_search_bar(const App *app) {
   term_style(t, TERM_ACCENT);
   fputs(" / ", stdout);
   const char *text = app->search.editing ? app->search.draft : view_title(app);
-  char context[256];
+  char context[1100];
+  const CatalogPage *cp = catalog_current(app);
+  if (!app->search.editing && app->views.current == CATALOG && cp) {
+    snprintf(context, sizeof context, "%s / %s", cp->result.title,
+             cp->result.subtitle);
+    text = context;
+  }
   const Playlist *pl = app_playlist(app);
   if (!app->search.editing && app->views.current == PLAYLISTS && pl &&
       *pl->source) {
@@ -133,6 +157,8 @@ static const char *empty_message(const App *app) {
                            : "Your queue is empty. Press a on a song.";
   if (app->views.current == SAVED)
     return "No saved tracks yet. Press s on a song.";
+  if (app->views.current == CATALOG)
+    return "No tracks in this section. v switches tabs.";
   if (app->views.current == PLAYLISTS) {
     const Playlist *p = app_playlist(app);
     return p && p->count && *p->source
@@ -349,7 +375,15 @@ static void draw_footer(const App *app, List v, size_t cur) {
   char summary[1100], count[40];
   term_line(t, t->rows - 5);
   rule(t, t->cols - 1);
-  if (selected || (playlist_directory(app) && app->playlists.count)) {
+  const CatalogPage *cp = catalog_current(app);
+  bool catalog_other =
+      app->views.current == CATALOG && cp && cp->mode != CATALOG_TRACKS;
+  if (catalog_other && catalog_count(app)) {
+    snprintf(count, sizeof count, " %zu / %zu ", cur + 1, catalog_count(app));
+    at(t->rows - 5, t->cols - (int)strlen(count));
+    term_style(t, TERM_DIM);
+    fputs(count, stdout);
+  } else if (selected || (playlist_directory(app) && app->playlists.count)) {
     snprintf(count, sizeof count, " %zu / %zu ",
              selected ? cur + 1 : app->playlist_index + 1,
              selected ? v.count : app->playlists.count);
@@ -395,6 +429,12 @@ static void draw_footer(const App *app, List v, size_t cur) {
     term_style(t, TERM_DIM);
     printf(" %s ", t->unicode ? "›" : ">");
     term_fit(t, summary, t->cols - 4);
+  } else if (catalog_other && cp->mode == CATALOG_LINKS &&
+             cur < cp->result.link_count) {
+    const BrowseLink *link = &cp->result.links[cur];
+    snprintf(summary, sizeof summary, "%s / %s", link->section, link->title);
+    term_style(t, TERM_DIM);
+    term_fit(t, summary, t->cols - 1);
   } else if (selected) {
     snprintf(summary, sizeof summary, "%s  /  %s%s%s", selected->title,
              selected->artists, *selected->album ? "  /  " : "",
@@ -432,6 +472,13 @@ static void draw_footer(const App *app, List v, size_t cur) {
                                          {"H", "hidden"},   {"h", "restore"},
                                          {"u", "refresh"},  {"B", "back"}};
 
+  static const Hint catalog_tracks[] = {{"Enter", "play"},
+                                        {"v", "browse"},
+                                        {"i", "artist"},
+                                        {"B", "back"},
+                                        {"A", "playlist"}};
+  static const Hint catalog_links[] = {
+      {"Enter", "open"}, {"v", "tracks/about"}, {"B", "back"}};
   static const Hint controls[] = {{"/", "find"},    {"Space", "pause"},
                                   {"+/-", "vol"},   {"b/n", "skip"},
                                   {"z", "shuffle"}, {"R", "repeat"}};
@@ -446,6 +493,12 @@ static void draw_footer(const App *app, List v, size_t cur) {
       break;
     case QUEUE:
       HINTS(t, t->rows - 1, queue, &help);
+      break;
+    case CATALOG:
+      if (catalog_other)
+        HINTS(t, t->rows - 1, catalog_links, &help);
+      else
+        HINTS(t, t->rows - 1, catalog_tracks, &help);
       break;
     case PLAYLISTS:
       if (playlist_directory(app))
@@ -492,6 +545,9 @@ static void draw_help(App *app) {
       {"s", "Save / unsave track"},
       {"PLAYLISTS", ""},
       {"A", "Add track to playlist"},
+      {"i / I", "Artist / enter artist ID"},
+      {"v", "Tracks / browse / about"},
+      {"B / Esc", "Back from catalog"},
       {"c / e", "Create / rename"},
       {"r / Delete", "Delete or hide track"},
       {"i / u", "Import / refresh list"},
@@ -551,7 +607,17 @@ void ui_draw(App *app) {
   }
   List list = app_view(app);
   size_t *position = &app->pos[app->views.current];
-  if (app->views.current != LYRICS && *position >= list.count)
+  const CatalogPage *cp = catalog_current(app);
+  bool catalog_other =
+      app->views.current == CATALOG && cp && cp->mode != CATALOG_TRACKS;
+  if (catalog_other) {
+    size_t count = catalog_count(app);
+    size_t last = cp->mode == CATALOG_ABOUT
+                      ? (count > (size_t)t->page ? count - (size_t)t->page : 0)
+                      : (count ? count - 1 : 0);
+    if (*position > last)
+      *position = last;
+  } else if (app->views.current != LYRICS && *position >= list.count)
     *position = list.count ? list.count - 1 : 0;
   size_t selected = *position;
   draw_tabs(app);
@@ -563,6 +629,8 @@ void ui_draw(App *app) {
     fputs("  ", stdout);
     term_fit(t, now ? now->title : "Nothing playing", t->cols - 3);
     lyrics_draw(&app->lyrics, t, selected);
+  } else if (catalog_other) {
+    catalog_draw(app);
   } else if (playlist_directory(app)) {
     playlist_directory_draw(app);
   } else {

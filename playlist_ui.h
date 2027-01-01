@@ -13,7 +13,8 @@ enum PlaylistDialogMode {
   PL_DIALOG_DELETE,
   PL_DIALOG_ADD,
   PL_DIALOG_CREATE_ADD,
-  PL_DIALOG_IMPORT
+  PL_DIALOG_IMPORT,
+  PL_DIALOG_ARTIST
 };
 
 typedef struct {
