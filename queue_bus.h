@@ -5,7 +5,9 @@
 
 #define QUEUE_INTERFACE "org.ymtui.Queue"
 #define PLAYER_PATH "/org/mpris/MediaPlayer2"
+/* Opening interface and existing members; extension and closing tag follow. */
 extern const char queue_xml[];
+Track queue_bus_lookup(const char *id);
 enum QueueAction {
   ADD_ID,
   NEXT_ID,

@@ -1,4 +1,6 @@
 #include "app.h"
+#include "app_library.h"
+#include "library_bus.h"
 #include "mpris.h"
 #include "playback.h"
 #include "queue_bus.h"
@@ -839,6 +841,7 @@ void app_start(App *app, bool start_local) {
   app->order.repeat = app->session.repeat;
   queue_bus_init(&app->queue, &app->order, &app->saved, app, bus_command,
                  bus_download);
+  app_library_init(app);
   mpris_init(&app->order, app, mpris_next, mpris_previous, mpris_pause,
              mpris_stop_cb);
   if (!app->search.results.count && *app->session.track.id) {
@@ -919,13 +922,22 @@ static bool poll_metadata(App *app) {
     return false;
   const enum MetadataAction action = app->metadata_action;
   PlaylistId id = app->metadata_playlist;
+  bool remote = app->metadata_bus;
+  app->metadata_bus = false;
   app->metadata_action = META_NONE;
   app->metadata_playlist = 0;
   const char *error = *result.error ? result.error : NULL;
+  const char *bus_error_name =
+      error ? QUEUE_INTERFACE ".Error.LookupFailed" : NULL;
   if (action == META_VISIT) {
-    if (error)
+    if (error) {
       snprintf(app->notice, sizeof app->notice, "%s", error);
-    else {
+      if (remote)
+        library_bus_complete(bus_error_name, 0);
+    } else if (remote) {
+      app_library_publish_browse(app, &result);
+      *app->notice = 0;
+    } else {
       catalog_accept(app, &result, app->metadata_kind, app->metadata_title);
       *app->notice = 0;
     }
@@ -939,17 +951,22 @@ static bool poll_metadata(App *app) {
     else
       error = playlist_refresh(&app->playlists, id, result.id, result.tracks,
                                result.count);
+    if (error)
+      bus_error_name = app_library_model_error(error);
   }
   if (error)
     snprintf(app->notice, sizeof app->notice, "%s", error);
   else {
-    if (action == META_IMPORT && app->views.current == PLAYLISTS)
+    library_bus_changed(id);
+    if (!remote && action == META_IMPORT && app->views.current == PLAYLISTS)
       playlist_open(app, id);
     const Playlist *p = playlist_get_const(&app->playlists, id);
     snprintf(app->notice, sizeof app->notice, "%s: %zu tracks, %zu hidden",
              action == META_IMPORT ? "Imported" : "Refreshed", result.count,
              p ? playlist_hidden_rows(p) : 0);
   }
+  if (remote)
+    library_bus_complete(bus_error_name, id);
   browse_free(&result);
   return true;
 }
@@ -1094,6 +1111,7 @@ void app_close(App *app) {
   cancel_sequence(app);
   lyrics_free(&app->lyrics);
   browse_cancel();
+  browse_free(&app->bus_catalog);
   catalog_free(&app->catalog);
   free(app->playlist_filtered);
   playlist_free(&app->playlists);

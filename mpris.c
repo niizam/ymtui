@@ -1,5 +1,6 @@
 
 #include "mpris.h"
+#include "library_bus.h"
 #include "playback.h"
 #include "queue_bus.h"
 #include <stdio.h>
@@ -139,47 +140,67 @@ static bool writable(const char *name) {
   return !strcmp(name, "Volume") || !strcmp(name, "Shuffle") ||
          !strcmp(name, "LoopStatus");
 }
+static bool append_xml(char *xml, size_t cap, const char *text) {
+  size_t n = strlen(xml), add = strlen(text);
+  if (n >= cap || add >= cap - n)
+    return false;
+  memcpy(xml + n, text, add + 1);
+  return true;
+}
 static void introspect(Call *c) {
-  char xml[8192];
-  snprintf(xml, sizeof xml,
-           "<node><interface name='org.freedesktop.DBus.Introspectable'>"
-           "<method name='Introspect'><arg direction='out' "
-           "type='s'/></method></interface>"
-           "<interface name='" PROPS "'>"
-           "<method name='Get'><arg type='s'/><arg type='s'/><arg type='v' "
-           "direction='out'/></method>"
-           "<method name='GetAll'><arg type='s'/><arg type='a{sv}' "
-           "direction='out'/></method>"
-           "<method name='Set'><arg type='s'/><arg type='s'/><arg "
-           "type='v'/></method>"
-           "<signal name='PropertiesChanged'><arg type='s'/><arg "
-           "type='a{sv}'/><arg type='as'/></signal></interface>");
+  char xml[16384];
+  int written = snprintf(xml, sizeof xml,
+      "<node><interface name='org.freedesktop.DBus.Introspectable'>"
+      "<method name='Introspect'><arg direction='out' "
+      "type='s'/></method></interface>"
+      "<interface name='" PROPS "'>"
+      "<method name='Get'><arg type='s'/><arg type='s'/><arg type='v' "
+      "direction='out'/></method>"
+      "<method name='GetAll'><arg type='s'/><arg type='a{sv}' "
+      "direction='out'/></method>"
+      "<method name='Set'><arg type='s'/><arg type='s'/><arg "
+      "type='v'/></method>"
+      "<signal name='PropertiesChanged'><arg type='s'/><arg "
+      "type='a{sv}'/><arg type='as'/></signal></interface>");
+  if (written < 0 || (size_t)written >= sizeof xml)
+    goto too_large;
   for (int i = 0; i < 2; i++) {
     const char *iface = i ? PLAYER : ROOT;
-    strcat(xml, "<interface name='");
-    strcat(xml, iface);
-    strcat(xml, "'>");
-    if (i)
-      strcat(xml, "<method name='Previous'/><method name='Next'/><method "
-                  "name='Play'/><method "
-                  "name='Pause'/><method "
-                  "name='PlayPause'/><method name='Stop'/>"
-                  "<method name='Seek'><arg type='x'/></method><method "
-                  "name='SetPosition'><arg type='o'/><arg type='x'/></method>"
-                  "<signal name='Seeked'><arg type='x'/></signal>");
+    if (!append_xml(xml, sizeof xml, "<interface name='") ||
+        !append_xml(xml, sizeof xml, iface) ||
+        !append_xml(xml, sizeof xml, "'>"))
+      goto too_large;
+    if (i &&
+        !append_xml(xml, sizeof xml,
+                      "<method name='Previous'/><method name='Next'/><method "
+                    "name='Play'/><method "
+                    "name='Pause'/><method "
+                    "name='PlayPause'/><method name='Stop'/>"
+                    "<method name='Seek'><arg type='x'/></method><method "
+                    "name='SetPosition'><arg type='o'/><arg type='x'/></method>"
+                    "<signal name='Seeked'><arg type='x'/></signal>"))
+      goto too_large;
     for (const Property *p = properties(iface); p->name; p++) {
       size_t len = strlen(xml);
-      snprintf(xml + len, sizeof xml - len,
-               "<property name='%s' type='%s' access='%s'/>", p->name, p->type,
-               writable(p->name) ? "readwrite" : "read");
+      written = snprintf(xml + len, sizeof xml - len,
+                         "<property name='%s' type='%s' access='%s'/>", p->name, p->type,
+                         writable(p->name) ? "readwrite" : "read");
+      if (written < 0 || (size_t)written >= sizeof xml - len)
+        goto too_large;
     }
-    strcat(xml, "</interface>");
+    if (!append_xml(xml, sizeof xml, "</interface>"))
+      goto too_large;
   }
-  strcat(xml, queue_xml);
-  strcat(xml, "</node>");
+  if (!append_xml(xml, sizeof xml, queue_xml) ||
+      !append_xml(xml, sizeof xml, library_xml) ||
+      !append_xml(xml, sizeof xml, "</interface></node>"))
+    goto too_large;
   Message m = {0};
   put_text(&m, xml);
   bus_reply(c, "s", &m);
+  return;
+too_large:
+  bus_error(c, ERROR "LimitsExceeded");
 }
 static bool valid(Reader *r) { return !r->bad && r->at == r->n; }
 static bool set_property(Reader *r, const Property *p) {

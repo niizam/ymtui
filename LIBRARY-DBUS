@@ -1,0 +1,115 @@
+Playlist and browse D-Bus methods
+================================
+
+The existing org.ymtui.Queue interface on /org/mpris/MediaPlayer2
+provides the following additional methods. Existing method signatures
+and result tuples are unchanged.
+
+Local playlists
+---------------
+
+  ListPlaylists(uu) -> a(ussuu)
+      offset, limit -> [(playlist_id, name, source_id, track_count,
+                          hidden_count)]
+  CreatePlaylist(s) -> u
+      name -> stable playlist_id
+  RenamePlaylist(us)
+      playlist_id, name
+  DeletePlaylist(u)
+      playlist_id
+  AddPlaylistTrack(us)
+      playlist_id, video_id
+  RemovePlaylistTrack(uu)
+      playlist_id, physical track index
+  MovePlaylistTrack(uuu)
+      playlist_id, physical from index, physical to index
+  PlayPlaylist(uu)
+      playlist_id, physical starting index
+  ListPlaylistTracks(uuub) -> a(usssssssb)
+      playlist_id, offset, limit, include_hidden
+      -> [(physical index, video_id, title, artist, album, duration,
+           artist browse_id, album browse_id, hidden)]
+
+  ImportPlaylist(s) -> u
+      YouTube playlist ID or URL -> stable local playlist_id
+  RefreshPlaylist(u) -> u
+      playlist_id -> same playlist_id on success
+  HidePlaylistTrack(us)
+      playlist_id, video_id
+  ShowPlaylistTrack(us)
+      playlist_id, video_id
+
+Imported playlists mirror the remote track membership. Their entries
+cannot be added, physically removed, or moved locally. Hide/show state
+is local and survives reload and refresh. A hidden entry can be found
+with include_hidden=true. A refresh is on demand. The source_id field
+is empty for an ordinary local playlist. The track_count includes
+hidden entries; hidden_count counts hidden entries in the current list.
+
+Offset is zero-based and applies to the filtered list in
+ListPlaylistTracks; every returned index refers to the underlying
+playlist, including hidden entries. Indices can change after playlist
+edits or refresh. The stable playlist_id is not a list row index.
+Limit=0 means 100; limits 1..100 are accepted. Fetch another page by
+advancing the offset; fewer than limit results indicates the last page.
+
+The PlaylistsChanged(u) signal gives clients the playlist_id of a changed
+playlist (including deletion). Reload lists after the signal.
+
+Metadata browsing
+-----------------
+
+  BrowseArtist(s) -> u
+      artist channel ID or supported URL/handle -> result handle
+  BrowseAlbum(s) -> u
+      album browse ID -> result handle
+  SaveAlbumPlaylist(u) -> u
+      latest successful BrowseAlbum handle -> editable playlist_id
+  BrowseSection(ss) -> u
+      browse ID, params from an artist link -> result handle
+  GetBrowseInfo(u) -> ssssuu
+      result handle -> browse_id, title, subtitle, description,
+                       track_count, link_count
+  ListBrowseTracks(uuu) -> a(usssssssb)
+      result handle, offset, limit
+      -> [(index, video_id, title, artists, album, duration,
+           artist browse_id, album browse_id, hidden=false)]
+  ListBrowseLinks(uuu) -> a(usssss)
+      result handle, offset, limit
+      -> [(kind, browse_id, params, title, subtitle, section)]
+
+Links from artist and album responses identify further browseable pages;
+use their IDs/params to request metadata. Browse results are paginated
+and separate from playlist storage. The latest successful browse result
+has a process-local generation handle; clients should not assume older
+handles remain available. SaveAlbumPlaylist requires the latest successful
+BrowseAlbum handle and creates an independent editable playlist. No browse
+request starts playback.
+
+Import, refresh, and remote browse calls can defer their D-Bus reply
+until the operation completes. Only one extension remote request is
+admitted at a time; another returns org.ymtui.Queue.Error.Busy.
+Errors are ordinary D-Bus error replies, not success with an empty list.
+A failed refresh leaves the previous local playlist unchanged.
+
+Protocol adapter contract
+-------------------------
+
+library_bus_call handles only the extension members and validates their
+signatures and argument ranges. The callback implements the application
+semantics and supplies a borrowed result as described in library_bus.h.
+The XML fragment belongs inside the existing Queue interface.
+Asynchronous calls retain only sender, serial and flags; application
+code calls library_bus_complete(error, id) once.
+
+The synthetic adapter test can be compiled without the application or
+D-Bus daemon, using the project's real encoder/decoder primitives:
+
+  clang -D_XOPEN_SOURCE=700 -std=c11 -Wall -Wextra -Wpedantic \
+    -Dbus_reply=library_test_reply -Dbus_error=library_test_error \
+    -Dbus_signal=library_test_signal -c library_bus.c \
+    -o /tmp/library_bus_test.o
+  clang -D_XOPEN_SOURCE=700 -std=c11 -Wall -Wextra -Wpedantic \
+    tests/test_library_bus.c /tmp/library_bus_test.o bus.c \
+    -o /tmp/test_library_bus
+  /tmp/test_library_bus

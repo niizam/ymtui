@@ -40,6 +40,10 @@ typedef struct App {
   uint64_t playlist_filter_revision;
   PlaylistId playlist_filter_id;
   enum MetadataAction metadata_action;
+  bool metadata_bus;
+  BrowseResult bus_catalog;
+  uint32_t bus_catalog_id;
+  enum BrowseKind bus_catalog_kind;
   PlaylistId metadata_playlist;
   enum BrowseKind metadata_kind;
   char metadata_title[512];

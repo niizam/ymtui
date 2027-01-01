@@ -1,4 +1,6 @@
 #include "../app.h"
+#include "../app_library.h"
+#include "../library_bus.h"
 #include "../ui.h"
 #include <assert.h>
 #include <limits.h>
@@ -82,8 +84,50 @@ int main(int argc, char **argv) {
     assert(catalog_key(app, 'C') && app->playlists.count == 1 &&
            app->playlists.items[0].count == 1 &&
            !*app->playlists.items[0].source);
+    /* Publish synthetic metadata to the independent bus catalog, then
+       save the album via the same callback used by the real D-Bus method.
+       No transport is connected, but the model mutation is observable. */
+    app_library_init(app);
+    BrowseResult bus_page = artist();
+    *bus_page.title = 0;
+    app->metadata_kind = BROWSE_ARTIST;
+    app_library_publish_browse(app, &bus_page);
+    assert(!bus_page.tracks && app->bus_catalog_kind == BROWSE_ARTIST &&
+           !strcmp(app->bus_catalog.title, "Artist"));
+    uint32_t artist_handle = app->bus_catalog_id;
+    Message body = {0};
+    put32(&body, artist_handle);
+    Call call = {.member = "SaveAlbumPlaylist",
+                 .sig = "u",
+                 .sender = ":1.1",
+                 .serial = 1,
+                 .body = {.p = body.bytes, .n = body.n}};
+    bool changed;
+    assert(library_bus_call(&call, &changed) && !changed &&
+           app->playlists.count == 1);
+
+    bus_page = artist();
+    strcpy(bus_page.id, "MPREsynthetic");
+    strcpy(bus_page.title, "Bus album");
+    app->metadata_kind = BROWSE_ALBUM;
+    app_library_publish_browse(app, &bus_page);
+    assert(!bus_page.tracks && app->bus_catalog_kind == BROWSE_ALBUM &&
+           app->bus_catalog_id != artist_handle);
+    call.body.at = 0;
+    assert(library_bus_call(&call, &changed) && !changed &&
+           app->playlists.count == 1);
+    body = (Message){0};
+    put32(&body, app->bus_catalog_id);
+    call.body = (Reader){body.bytes, body.n, 0, false, false};
+    assert(library_bus_call(&call, &changed) && changed &&
+           app->playlists.count == 2 && app->playlists.items[1].count == 2 &&
+           !*app->playlists.items[1].source &&
+           !strcmp(app->playlists.items[1].name, "Bus album"));
+    assert(app->catalog.depth == 2 && app->views.current == CATALOG);
+    library_bus_close();
+    browse_free(&app->bus_catalog);
     playlist_free(&app->playlists);
-    assert(!playlist_load(&app->playlists) && app->playlists.count == 1);
+    assert(!playlist_load(&app->playlists) && app->playlists.count == 2);
     playlist_free(&app->playlists);
     const char *files[] = {"/.cache/ytm/playlists", "/.cache/ytm", "/.cache",
                            ""};

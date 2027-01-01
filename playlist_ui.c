@@ -1,5 +1,6 @@
 #include "playlist_ui.h"
 #include "app.h"
+#include "library_bus.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -160,8 +161,8 @@ bool playlist_dialog_key(App *app, int key) {
       d->mode = PL_DIALOG_CREATE_ADD;
       return true;
     }
-    error = playlist_add(&app->playlists, app->playlists.items[d->choice].id,
-                         &d->track);
+    id = app->playlists.items[d->choice].id;
+    error = playlist_add(&app->playlists, id, &d->track);
     if (!error)
       notice(app, NULL, "Added to playlist");
     break;
@@ -207,8 +208,13 @@ bool playlist_dialog_key(App *app, int key) {
   }
   if (error)
     snprintf(d->error, sizeof d->error, "%s", error);
-  else
+  else {
+    if (id && (d->mode == PL_DIALOG_DELETE || d->mode == PL_DIALOG_ADD ||
+               d->mode == PL_DIALOG_CREATE || d->mode == PL_DIALOG_CREATE_ADD ||
+               d->mode == PL_DIALOG_RENAME))
+      library_bus_changed(id);
     d->mode = PL_DIALOG_NONE;
+  }
   return true;
 }
 
@@ -295,23 +301,29 @@ bool playlist_ui_key(App *app, int key, const Track *selected) {
     }
     return true;
   case 'h':
-    if (*p->source && selected && playlist_hidden(p, selected->id))
-      notice(app,
-             playlist_set_hidden(&app->playlists, p->id, selected->id, false),
-             "Restored track to playlist");
+    if (*p->source && selected && playlist_hidden(p, selected->id)) {
+      PlaylistId id = p->id;
+      error = playlist_set_hidden(&app->playlists, id, selected->id, false);
+      notice(app, error, "Restored track to playlist");
+      if (!error)
+        library_bus_changed(id);
+    }
     return true;
   case 'r':
   case KEY_DELETE:
     if (selected) {
       bool imported = *p->source != 0;
+      PlaylistId id = p->id;
       if (imported)
-        error = playlist_set_hidden(&app->playlists, p->id, selected->id, true);
+        error = playlist_set_hidden(&app->playlists, id, selected->id, true);
       else
-        error = playlist_remove(&app->playlists, p->id,
+        error = playlist_remove(&app->playlists, id,
                                 app_playlist_physical(app, p, *i));
       notice(app, error,
              imported ? "Track hidden; H shows hidden tracks"
                       : "Removed from playlist");
+      if (!error)
+        library_bus_changed(id);
       List visible = app_view(app);
       if (*i >= visible.count)
         *i = visible.count ? visible.count - 1 : 0;
@@ -325,10 +337,13 @@ bool playlist_ui_key(App *app, int key, const Track *selected) {
     }
     if (*i < p->count && (key == 'J' ? *i + 1 < p->count : *i > 0)) {
       size_t to = key == 'J' ? *i + 1 : *i - 1;
-      error = playlist_move(&app->playlists, p->id, *i, to);
+      PlaylistId id = p->id;
+      error = playlist_move(&app->playlists, id, *i, to);
       notice(app, error, "Playlist reordered");
-      if (!error)
+      if (!error) {
         *i = to;
+        library_bus_changed(id);
+      }
     }
     return true;
   default:

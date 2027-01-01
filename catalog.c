@@ -1,5 +1,6 @@
 #include "catalog.h"
 #include "app.h"
+#include "library_bus.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -141,7 +142,7 @@ size_t catalog_count(const App *app) {
 }
 
 bool catalog_key(App *app, int key) {
-  if (app->metadata_action == META_VISIT && key == 27) {
+  if (app->metadata_action == META_VISIT && !app->metadata_bus && key == 27) {
     browse_cancel();
     app->metadata_action = META_NONE;
     strcpy(app->notice, "Browse cancelled");
@@ -178,6 +179,8 @@ bool catalog_key(App *app, int key) {
                           page->result.tracks, page->result.count, &id);
     snprintf(app->notice, sizeof app->notice, "%s",
              err ? err : "Album saved as a local playlist");
+    if (!err)
+      library_bus_changed(id);
     return true;
   }
   if (key == 'v') {

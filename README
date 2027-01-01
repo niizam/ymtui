@@ -82,7 +82,8 @@ Files and desktop controls
   state live in ~/.cache/ytm/. The last song restores paused.
 
   With a D-Bus session, use MPRIS for playback and org.ymtui.Queue for
-  search, queue management, downloads and lyrics. For make check-dbus,
+  search, queue management, downloads, lyrics, playlists and metadata browse.
+  See LIBRARY-DBUS for the playlist and browse methods. For make check-dbus,
   install dbus (on OpenBSD its package needs the xbase set).
 
   To list methods while ymtui is running, use
