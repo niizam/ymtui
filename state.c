@@ -116,6 +116,7 @@ static void read_track(Json *j, Track *t) {
   snprintf(t->album, sizeof t->album, "%s", str(j, "album"));
   snprintf(t->duration, sizeof t->duration, "%s", str(j, "duration"));
   snprintf(t->thumbnail, sizeof t->thumbnail, "%s", str(j, "thumbnail"));
+  *t->artist_id = *t->album_id = 0;
   if (browse_id_valid(str(j, "artist_id"), "UC"))
     strcpy(t->artist_id, str(j, "artist_id"));
   if (browse_id_valid(str(j, "album_id"), "MPRE"))
