@@ -8,6 +8,7 @@
 typedef struct {
   char id[12], title[512], artists[512], album[512], duration[24];
   char thumbnail[2048];
+  char artist_id[128], album_id[128];
 } Track;
 typedef struct {
   Track tracks[LIMIT];

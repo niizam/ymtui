@@ -2,3 +2,8 @@
 /ymtui
 /test_engine
 /tests/test_dbus
+
+/test_browse
+/test_catalog
+/test_sequence
+/test_library_bus

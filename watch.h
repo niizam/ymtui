@@ -29,6 +29,11 @@ void watch_free(Watch *w);
 /* Loads the queue in a child process. A new request replaces the old one. */
 bool watch_start(const char *id);
 void watch_cancel(void);
+void watch_queue_cancel(void);
+/* End-of-playlist continuation, separate from radio and bus previews. */
+bool recommend_start(const char *id);
+bool recommend_poll(Watch *out);
+void recommend_cancel(void);
 bool watch_pending(void);
 /* Receives a finished request. Returns true once per request. */
 bool watch_poll(Watch *out);

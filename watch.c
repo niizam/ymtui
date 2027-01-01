@@ -131,6 +131,9 @@ void parse_watch_queue(WatchList *out, const char *data, bool continuation) {
     }
     runs_text(get(v, "lengthText"), t->duration, sizeof t->duration);
     thumbnail(t, get(v, "thumbnail"));
+    track_browse_text(t, get(v, "shortBylineText"));
+    track_browse_text(t, get(v, "longBylineText"));
+    track_browse_menu(t, v);
     track_defaults(t);
   }
   json_free(&doc);
@@ -206,6 +209,7 @@ void parse_related(WatchList *out, const char *data) {
               "text"),
           t->album, sizeof t->album);
       thumbnail(t, get(row, "thumbnail"));
+      track_browse_columns(t, row);
       track_defaults(t);
     }
     break;
@@ -316,7 +320,7 @@ void watch_free(Watch *w) {
   *w = (Watch){0};
 }
 
-enum { QUEUE_JOB, LYRICS_JOB, PREVIEW_JOB };
+enum { QUEUE_JOB, LYRICS_JOB, RECOMMEND_JOB, PREVIEW_JOB };
 static void load_parts(const char *id, Watch *out, bool radio, bool lyrics,
                        bool related) {
   watch_free(out);
@@ -388,8 +392,11 @@ static void cancel_job(int which) {
   jobs[which].pid = 0;
   jobs[which].file = NULL;
 }
+void watch_queue_cancel(void) { cancel_job(QUEUE_JOB); }
+void recommend_cancel(void) { cancel_job(RECOMMEND_JOB); }
 void watch_cancel(void) {
   cancel_job(QUEUE_JOB);
+  cancel_job(RECOMMEND_JOB);
   cancel_job(LYRICS_JOB);
 }
 bool watch_pending(void) { return jobs[QUEUE_JOB].pid > 0; }
@@ -437,7 +444,8 @@ static bool start_job(int which, const char *id) {
     load_parts(id, &w, which == QUEUE_JOB || which == PREVIEW_JOB + RADIO,
                which == LYRICS_JOB || which == PREVIEW_JOB + ORIGINAL_TEXT ||
                    which == PREVIEW_JOB + ROMAN_TEXT,
-               which == QUEUE_JOB || which == PREVIEW_JOB + RELATED);
+               which == QUEUE_JOB || which == RECOMMEND_JOB ||
+                   which == PREVIEW_JOB + RELATED);
     // Run in this lookup's child, leaving the Lyrics tab's worker alone.
     if (which == PREVIEW_JOB + ROMAN_TEXT && !*w.error && w.lyrics &&
         roman_has_cjk(w.lyrics, strlen(w.lyrics))) {
@@ -461,6 +469,9 @@ static bool start_job(int which, const char *id) {
   return true;
 }
 bool watch_start(const char *id) { return start_job(QUEUE_JOB, id); }
+bool recommend_start(const char *id) {
+  return valid_id(id) && start_job(RECOMMEND_JOB, id);
+}
 bool lyrics_start(const char *id) { return start_job(LYRICS_JOB, id); }
 bool lyrics_pending(void) { return jobs[LYRICS_JOB].pid > 0; }
 void lyrics_cancel(void) { cancel_job(LYRICS_JOB); }
@@ -500,6 +511,7 @@ static bool poll_job(int which, Watch *out) {
   return true;
 }
 bool watch_poll(Watch *out) { return poll_job(QUEUE_JOB, out); }
+bool recommend_poll(Watch *out) { return poll_job(RECOMMEND_JOB, out); }
 bool lyrics_poll(Watch *out) { return poll_job(LYRICS_JOB, out); }
 
 bool preview_start(enum Preview kind, const char *id) {

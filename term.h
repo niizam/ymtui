@@ -6,10 +6,15 @@
 #include <termios.h>
 
 #define TERM_RESET "\033[0m"
-#define TERM_RED "\033[1;91m"
-#define TERM_DIM "\033[90m"
-#define TERM_BOLD "\033[1m"
-#define TERM_SELECT "\033[1;97;48;5;24m"
+/* The canvas stays on the terminal's own background. */
+#define TERM_ACCENT "\033[0;38;5;210m"
+#define TERM_DIM "\033[0;38;5;245m"
+#define TERM_RULE "\033[0;38;5;239m"
+#define TERM_BOLD "\033[0;1m"
+#define TERM_SELECT "\033[0;1;38;5;217;48;5;237m"
+#define TERM_BADGE "\033[0;1;38;5;234;48;5;210m"
+#define TERM_ALERT "\033[0;38;5;216m"
+#define TERM_PANEL "\033[0;38;5;252;48;5;235m"
 
 enum Key {
   KEY_UP = 256,
@@ -25,7 +30,7 @@ enum Key {
 
 typedef struct {
   int rows, cols, page;
-  bool plain;
+  bool plain, unicode;
   struct termios original;
 } Term;
 
@@ -42,6 +47,9 @@ bool term_take_suspend(void);
 void term_style(const Term *t, const char *s);
 void term_line(const Term *t, int n);
 int term_render(const char *s, int width);
+int term_width(const char *s, size_t length);
+size_t term_window(const char *s, size_t cursor, int width);
+void term_fit(const Term *t, const char *s, int width);
 void term_field(const char *s, int width);
 int term_key(void);
 

@@ -1,5 +1,5 @@
-#include "proc.h"
 #include "../bus.h"
+#include "proc.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -253,8 +253,7 @@ static void client_reply(Test *t, uint32_t serial, Reply *r, long long until) {
 
 static void hello(Test *t) {
   Client *c = &t->client;
-  uint32_t serial =
-      client_call(c, DAEMON, DAEMON, "Hello", "", NULL);
+  uint32_t serial = client_call(c, DAEMON, DAEMON, "Hello", "", NULL);
   Reply r;
   client_reply(t, serial, &r, proc_until(&t->session, CALL_TIMEOUT));
   CHECK(r.type == METHOD_RETURN);
@@ -265,10 +264,18 @@ static uint32_t send_queue(Test *t, const char *method, const char *sig,
                            const char *const *strings, const uint32_t *nums,
                            size_t nnums) {
   Message m = {0};
-  for (size_t i = 0; sig[i] == 's'; i++)
-    put_text(&m, strings[i]);
-  for (size_t i = 0; i < nnums; i++)
-    put32(&m, nums[i]);
+  size_t n = 0, ns = 0;
+  for (size_t i = 0; sig[i]; i++) {
+    if (sig[i] == 's') {
+      CHECK(strings && strings[ns]);
+      put_text(&m, strings[ns++]);
+    } else {
+      CHECK(sig[i] == 'u' || sig[i] == 'b');
+      CHECK(nums && n < nnums);
+      put32(&m, nums[n++]);
+    }
+  }
+  CHECK(n == nnums);
   CHECK(!m.bad);
   return client_call(&t->client, DEST, QUEUE, method, sig, sig[0] ? &m : NULL);
 }
@@ -294,8 +301,8 @@ static void rejected(Test *t, const char *error, const char *method,
   Reply r;
   call(t, &r, method, sig, strings, nums, nnums);
   if (r.type != ERROR_REPLY || !strstr(r.error, error))
-    fprintf(stderr, "%s: expected %s, got type %u %s\n", method, error,
-            r.type, r.error);
+    fprintf(stderr, "%s: expected %s, got type %u %s\n", method, error, r.type,
+            r.error);
   CHECK(r.type == ERROR_REPLY && strstr(r.error, error));
   free(r.raw);
 }
@@ -410,8 +417,8 @@ static int proxy_accept(Test *t) {
   }
 }
 
-static void download(Test *t, const char *dir, const char *name,
-                     char *path, size_t size) {
+static void download(Test *t, const char *dir, const char *name, char *path,
+                     size_t size) {
   Reply r;
   const char *s[] = {"ddddddddddd", dir, name};
   call(t, &r, "Download", "sss", s, NULL, 0);
@@ -423,10 +430,10 @@ static void download(Test *t, const char *dir, const char *name,
 static void check_library(Test *t) {
   // A minimal WebM track and one silent Opus packet, for offline copy tests.
   static const unsigned char audio[] = {
-      0xae, 0xa1, 0xd7, 0x81, 0x01, 0x86, 0x86, 'A',  '_',  'O',  'P',  'U',
-      'S',  0x63, 0xa2, 0x93, 'O',  'p',  'u',  's',  'H',  'e',  'a',  'd',
-      0x01, 0x02, 0x00, 0x00, 0x80, 0xbb, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa3,
-      0x87, 0x81, 0x00, 0x00, 0x80, 0xf8, 0xff, 0xfe};
+      0xae, 0xa1, 0xd7, 0x81, 0x01, 0x86, 0x86, 'A',  '_',  'O',  'P',
+      'U',  'S',  0x63, 0xa2, 0x93, 'O',  'p',  'u',  's',  'H',  'e',
+      'a',  'd',  0x01, 0x02, 0x00, 0x00, 0x80, 0xbb, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0xa3, 0x87, 0x81, 0x00, 0x00, 0x80, 0xf8, 0xff, 0xfe};
   char path[1024], dest[1024], saved[1024], cache[1024];
   snprintf(path, sizeof path, "%s/Artist - Local title [ddddddddddd].webm",
            t->library);
@@ -498,7 +505,7 @@ static void check_library(Test *t) {
   }
 }
 
-static void check_queue(Test *t) {
+static void wait_queue_ready(Test *t) {
   // Wait until ymtui owns its bus name.
   long long until = proc_until(&t->session, 10000);
   for (;;) {
@@ -512,6 +519,10 @@ static void check_queue(Test *t) {
     CHECK(!t->app->reaped);
     CHECK(proc_left(&t->session, until) > 0);
   }
+}
+
+static void check_queue(Test *t) {
+  wait_queue_ready(t);
   list(t, "ListQueue");
   CHECK(t->count == 250 && row_index(t, "00000000249") < t->count);
   const char *a[] = {"aaaaaaaaaaa"}, *bad[] = {"bad"}, *blank[] = {"   "};
@@ -552,6 +563,288 @@ static void check_queue(Test *t) {
   free(r.raw);
 }
 
+/*
+ * Exercise the real remote interface with synthetic metadata. HTTPS_PROXY
+ * points to the test loopback listener; nothing is fetched or played.
+ */
+#define IMPORT_ID 1u
+#define IMPORT_SOURCE "PLsynthetic0000000000000000000000"
+#define IMPORT_FIRST "hidden00001"
+#define IMPORT_SECOND "visible0002"
+#define IMPORT_THIRD "visible0003"
+
+typedef struct {
+  uint32_t id, total, hidden;
+  char name[128], source[128];
+} PlaylistRow;
+
+typedef struct {
+  uint32_t index;
+  char id[12];
+  bool hidden;
+} PlaylistTrackRow;
+
+static size_t read_array(Reader *b) {
+  size_t bytes = read32(b);
+  b->at = (b->at + 7) & ~(size_t)7;
+  CHECK(!b->bad && b->at <= b->n && bytes == b->n - b->at);
+  return b->at + bytes;
+}
+
+static size_t playlist_list(Test *t, uint32_t offset, uint32_t limit,
+                            PlaylistRow *rows, size_t cap) {
+  Reply r;
+  uint32_t args[] = {offset, limit};
+  call(t, &r, "ListPlaylists", "uu", NULL, args, 2);
+  CHECK(r.type == METHOD_RETURN && !strcmp(r.sig, "a(ussuu)"));
+  Reader *b = &r.body;
+  size_t end = read_array(b), n = 0;
+  while (b->at < end && !b->bad) {
+    CHECK(n < cap);
+    b->at = (b->at + 7) & ~(size_t)7;
+    PlaylistRow *row = &rows[n++];
+    row->id = read32(b);
+    snprintf(row->name, sizeof row->name, "%s", read_text(b));
+    snprintf(row->source, sizeof row->source, "%s", read_text(b));
+    row->total = read32(b);
+    row->hidden = read32(b);
+    CHECK(row->id && row->hidden <= row->total);
+  }
+  CHECK(!b->bad && b->at == end);
+  free(r.raw);
+  return n;
+}
+
+static size_t playlist_tracks(Test *t, uint32_t id, uint32_t offset,
+                              uint32_t limit, bool hidden,
+                              PlaylistTrackRow *rows, size_t cap) {
+  Reply r;
+  uint32_t args[] = {id, offset, limit, hidden};
+  call(t, &r, "ListPlaylistTracks", "uuub", NULL, args, 4);
+  CHECK(r.type == METHOD_RETURN && !strcmp(r.sig, "a(usssssssb)"));
+  Reader *b = &r.body;
+  size_t end = read_array(b), n = 0;
+  while (b->at < end && !b->bad) {
+    CHECK(n < cap);
+    b->at = (b->at + 7) & ~(size_t)7;
+    PlaylistTrackRow *row = &rows[n++];
+    row->index = read32(b);
+    snprintf(row->id, sizeof row->id, "%s", read_text(b));
+    for (int k = 0; k < 6; k++)
+      read_text(b);
+    uint32_t value = read32(b);
+    CHECK(value <= 1);
+    row->hidden = value != 0;
+  }
+  CHECK(!b->bad && b->at == end);
+  free(r.raw);
+  return n;
+}
+
+static const PlaylistRow *find_playlist(const PlaylistRow *rows, size_t n,
+                                        uint32_t id) {
+  for (size_t i = 0; i < n; i++)
+    if (rows[i].id == id)
+      return &rows[i];
+  return NULL;
+}
+
+static void seed_playlists(Test *t) {
+  static const char seed[] =
+      "{\"version\":2,\"next_id\":\"2\"}\n"
+      "{\"type\":\"playlist\",\"id\":\"1\",\"count\":3,\"name\":\"Imported "
+      "fixture\","
+      "\"source\":\"" IMPORT_SOURCE "\",\"hidden_count\":1}\n"
+      "{\"type\":\"track\",\"id\":\"" IMPORT_FIRST "\",\"title\":\"One\","
+      "\"artists\":\"Synthetic\",\"album\":\"Fixture\",\"duration\":\"1:00\","
+      "\"thumbnail\":\"\",\"artist_id\":\"\",\"album_id\":\"\"}\n"
+      "{\"type\":\"track\",\"id\":\"" IMPORT_SECOND "\",\"title\":\"Two\","
+      "\"artists\":\"Synthetic\",\"album\":\"Fixture\",\"duration\":\"2:00\","
+      "\"thumbnail\":\"\",\"artist_id\":\"\",\"album_id\":\"\"}\n"
+      "{\"type\":\"track\",\"id\":\"" IMPORT_THIRD "\",\"title\":\"Three\","
+      "\"artists\":\"Synthetic\",\"album\":\"Fixture\",\"duration\":\"3:00\","
+      "\"thumbnail\":\"\",\"artist_id\":\"\",\"album_id\":\"\"}\n"
+      "{\"type\":\"hidden\",\"id\":\"" IMPORT_FIRST "\"}\n";
+  char path[1024];
+  snprintf(path, sizeof path, "%s/playlists", t->cache);
+  write_file(path, seed, sizeof seed - 1);
+}
+
+static uint32_t create_playlist(Test *t, const char *name) {
+  Reply r;
+  const char *args[] = {name};
+  call(t, &r, "CreatePlaylist", "s", args, NULL, 0);
+  CHECK(r.type == METHOD_RETURN && !strcmp(r.sig, "u"));
+  uint32_t id = read32(&r.body);
+  CHECK(id && !r.body.bad && r.body.at == r.body.n);
+  free(r.raw);
+  return id;
+}
+
+static void playlist_string(Test *t, const char *method, uint32_t id,
+                            const char *text) {
+  Reply r;
+  uint32_t nums[] = {id};
+  const char *args[] = {text};
+  call(t, &r, method, "us", args, nums, 1);
+  expect_ok(&r);
+}
+
+static void playlist_numbers(Test *t, const char *method, const char *sig,
+                             const uint32_t *args, size_t n) {
+  Reply r;
+  call(t, &r, method, sig, NULL, args, n);
+  expect_ok(&r);
+}
+
+static void check_introspection(Test *t) {
+  uint32_t serial =
+      client_call(&t->client, DEST, "org.freedesktop.DBus.Introspectable",
+                  "Introspect", "", NULL);
+  Reply r;
+  client_reply(t, serial, &r, proc_until(&t->session, CALL_TIMEOUT));
+  CHECK(r.type == METHOD_RETURN && !strcmp(r.sig, "s"));
+  const char *xml = read_text(&r.body);
+  const char *members[] = {
+      "ListQueue",           "ListPlaylists",     "CreatePlaylist",
+      "RenamePlaylist",      "DeletePlaylist",    "AddPlaylistTrack",
+      "RemovePlaylistTrack", "MovePlaylistTrack", "PlayPlaylist",
+      "ListPlaylistTracks",  "ImportPlaylist",    "RefreshPlaylist",
+      "HidePlaylistTrack",   "ShowPlaylistTrack", "BrowseArtist",
+      "BrowseAlbum",         "SaveAlbumPlaylist", "BrowseSection",
+      "GetBrowseInfo",
+      "ListBrowseTracks",    "ListBrowseLinks",   "PlaylistsChanged"};
+  for (size_t i = 0; i < sizeof members / sizeof *members; i++) {
+    char member[128];
+    snprintf(member, sizeof member, "name='%s'", members[i]);
+    CHECK(strstr(xml, member));
+  }
+  CHECK(strstr(xml, "a(usssssssb)") && strstr(xml, "a(usssss)") &&
+        strstr(xml, "</node>") && !r.body.bad && r.body.at == r.body.n);
+  free(r.raw);
+}
+
+static void check_imported_fixture(Test *t) {
+  PlaylistRow pl[8];
+  size_t n = playlist_list(t, 0, 0, pl, 8);
+  const PlaylistRow *row = find_playlist(pl, n, IMPORT_ID);
+  CHECK(row && !strcmp(row->source, IMPORT_SOURCE) && row->total == 3 &&
+        row->hidden == 1);
+  PlaylistTrackRow tracks[4];
+  CHECK(playlist_tracks(t, IMPORT_ID, 0, 0, false, tracks, 4) == 2);
+  CHECK(tracks[0].index == 1 && !strcmp(tracks[0].id, IMPORT_SECOND) &&
+        !tracks[0].hidden && tracks[1].index == 2 &&
+        !strcmp(tracks[1].id, IMPORT_THIRD) && !tracks[1].hidden);
+  CHECK(playlist_tracks(t, IMPORT_ID, 0, 1, true, tracks, 4) == 1);
+  CHECK(tracks[0].index == 0 && !strcmp(tracks[0].id, IMPORT_FIRST) &&
+        tracks[0].hidden);
+  CHECK(playlist_tracks(t, IMPORT_ID, 1, 1, false, tracks, 4) == 1);
+  CHECK(tracks[0].index == 2 && !strcmp(tracks[0].id, IMPORT_THIRD));
+}
+
+static void remote_failure(Test *t, const char *method, const char *sig,
+                           const char *const *strings, const uint32_t *nums,
+                           size_t nnums) {
+  uint32_t serial = send_queue(t, method, sig, strings, nums, nnums);
+  int conn = proxy_accept(t);
+  // A second remote operation is rejected while the first one is pending;
+  // independent metadata/local listing calls remain responsive.
+  const char *artist[] = {"UCsynthetic"};
+  rejected(t, "Busy", "BrowseArtist", "s", artist, NULL, 0);
+  PlaylistRow rows[8];
+  CHECK(playlist_list(t, 0, 0, rows, 8) == 2);
+  session_close(&t->session, conn);
+  Reply r;
+  client_reply(t, serial, &r, proc_until(&t->session, CALL_TIMEOUT));
+  CHECK(r.type == ERROR_REPLY && strstr(r.error, "LookupFailed"));
+  free(r.raw);
+}
+
+static uint32_t check_playlists(Test *t) {
+  check_introspection(t);
+  check_imported_fixture(t);
+  uint32_t imported[] = {IMPORT_ID}, imported_index[] = {IMPORT_ID, 0};
+  uint32_t imported_move[] = {IMPORT_ID, 0, 1};
+  const char *video[] = {"aaaaaaaaaaa"};
+  // Imported membership is immutable on the wire; hiding is separate.
+  rejected(t, "ReadOnly", "RemovePlaylistTrack", "uu", NULL, imported_index, 2);
+  rejected(t, "ReadOnly", "MovePlaylistTrack", "uuu", NULL, imported_move, 3);
+  rejected(t, "ReadOnly", "AddPlaylistTrack", "us", video, imported, 1);
+  playlist_string(t, "ShowPlaylistTrack", IMPORT_ID, IMPORT_FIRST);
+  PlaylistTrackRow tracks[4];
+  CHECK(playlist_tracks(t, IMPORT_ID, 0, 0, false, tracks, 4) == 3);
+  CHECK(tracks[0].index == 0 && !tracks[0].hidden);
+  playlist_string(t, "HidePlaylistTrack", IMPORT_ID, IMPORT_FIRST);
+  check_imported_fixture(t);
+
+  uint32_t first = create_playlist(t, "Local fixture");
+  uint32_t second = create_playlist(t, "Other");
+  CHECK(first != second && first != IMPORT_ID && second != IMPORT_ID);
+  PlaylistRow pl[8];
+  CHECK(playlist_list(t, 0, 1, pl, 8) == 1);
+  uint32_t page0 = pl[0].id;
+  CHECK(playlist_list(t, 1, 1, pl, 8) == 1 && pl[0].id != page0);
+  CHECK(playlist_list(t, 0, 0, pl, 8) == 3);
+  playlist_string(t, "RenamePlaylist", first, "Renamed fixture");
+  playlist_string(t, "AddPlaylistTrack", first, "aaaaaaaaaaa");
+  playlist_string(t, "AddPlaylistTrack", first, "bbbbbbbbbbb");
+  uint32_t move[] = {first, 1, 0}, remove[] = {first, 1};
+  playlist_numbers(t, "MovePlaylistTrack", "uuu", move, 3);
+  CHECK(playlist_tracks(t, first, 0, 1, false, tracks, 4) == 1);
+  CHECK(tracks[0].index == 0 && !strcmp(tracks[0].id, "bbbbbbbbbbb"));
+  CHECK(playlist_tracks(t, first, 1, 1, false, tracks, 4) == 1);
+  CHECK(tracks[0].index == 1 && !strcmp(tracks[0].id, "aaaaaaaaaaa"));
+  playlist_numbers(t, "RemovePlaylistTrack", "uu", remove, 2);
+  CHECK(playlist_tracks(t, first, 0, 0, false, tracks, 4) == 1 &&
+        !strcmp(tracks[0].id, "bbbbbbbbbbb"));
+  CHECK(playlist_tracks(t, first, 1, 0, false, tracks, 4) == 0);
+
+  uint32_t delete_id[] = {second};
+  playlist_numbers(t, "DeletePlaylist", "u", delete_id, 1);
+  uint32_t replacement = create_playlist(t, "Replacement");
+  CHECK(replacement != first && replacement != second &&
+        replacement != IMPORT_ID);
+  delete_id[0] = replacement;
+  playlist_numbers(t, "DeletePlaylist", "u", delete_id, 1);
+
+  uint32_t bad_page[] = {0, 101};
+  uint32_t bad_index[] = {first, 99}, unknown[] = {second};
+  const char *blank[] = {"   "}, *bad_id[] = {"bad"};
+  rejected(t, "InvalidArgs", "ListPlaylists", "uu", NULL, bad_page, 2);
+  rejected(t, "InvalidArgs", "CreatePlaylist", "s", blank, NULL, 0);
+  rejected(t, "InvalidArgs", "AddPlaylistTrack", "us", bad_id, &first, 1);
+  rejected(t, "OutOfRange", "RemovePlaylistTrack", "uu", NULL, bad_index, 2);
+  rejected(t, "OutOfRange", "PlayPlaylist", "uu", NULL, bad_index, 2);
+  rejected(t, "NotFound", "DeletePlaylist", "u", NULL, unknown, 1);
+  rejected(t, "NotFound", "GetBrowseInfo", "u", NULL, imported, 1);
+  rejected(t, "NotFound", "SaveAlbumPlaylist", "u", NULL, imported, 1);
+
+  const char *import[] = {
+      "https://music.youtube.com/playlist?list=PLotherSynthetic"};
+  const char *artist[] = {"UCsynthetic"}, *album[] = {"MPREb_synthetic"};
+  const char *section[] = {"MPADUCsynthetic", "params"};
+  remote_failure(t, "ImportPlaylist", "s", import, NULL, 0);
+  remote_failure(t, "RefreshPlaylist", "u", NULL, imported, 1);
+  remote_failure(t, "BrowseArtist", "s", artist, NULL, 0);
+  remote_failure(t, "BrowseAlbum", "s", album, NULL, 0);
+  remote_failure(t, "BrowseSection", "ss", section, NULL, 0);
+  check_imported_fixture(t);
+  return first;
+}
+
+static void check_playlist_reload(Test *t, uint32_t local_id) {
+  PlaylistRow pl[8];
+  size_t n = playlist_list(t, 0, 0, pl, 8);
+  CHECK(n == 2);
+  const PlaylistRow *row = find_playlist(pl, n, local_id);
+  CHECK(row && !strcmp(row->name, "Renamed fixture") && !*row->source &&
+        row->total == 1 && !row->hidden);
+  PlaylistTrackRow tracks[4];
+  CHECK(playlist_tracks(t, local_id, 0, 0, false, tracks, 4) == 1 &&
+        !strcmp(tracks[0].id, "bbbbbbbbbbb"));
+  check_imported_fixture(t);
+}
+
 static void add_env(Test *t, const char *entry) {
   CHECK(t->env_count + 1 < sizeof t->env / sizeof *t->env);
   t->env[t->env_count++] = strdup(entry);
@@ -585,8 +878,8 @@ static void build_env(Test *t) {
 }
 
 static void start_bus(Test *t) {
-  char *argv[] = {"dbus-daemon", "--session", "--nofork",
-                  "--print-address=1", NULL};
+  char *argv[] = {"dbus-daemon", "--session", "--nofork", "--print-address=1",
+                  NULL};
   t->bus = proc_spawn(&t->session, "dbus-daemon", argv, t->env, false);
   long long until = proc_until(&t->session, CALL_TIMEOUT);
   while (!memchr(t->bus->output.data ? t->bus->output.data : "", '\n',
@@ -594,9 +887,9 @@ static void start_bus(Test *t) {
     CHECK(!t->bus->reaped);
     CHECK(proc_pump(&t->session, until));
   }
-  size_t n = (size_t)((char *)memchr(t->bus->output.data, '\n',
-                                    t->bus->output.len) -
-                      t->bus->output.data);
+  size_t n =
+      (size_t)((char *)memchr(t->bus->output.data, '\n', t->bus->output.len) -
+               t->bus->output.data);
   CHECK(n < sizeof t->address);
   memcpy(t->address, t->bus->output.data, n);
   t->address[n] = 0;
@@ -650,6 +943,7 @@ int main(int argc, char **argv) {
   }
   CHECK(!fclose(f));
 
+  seed_playlists(&t);
   start_bus(&t);
   client_open(&t, t.address);
   hello(&t);
@@ -682,6 +976,7 @@ int main(int argc, char **argv) {
 
   check_queue(&t);
   check_library(&t);
+  uint32_t local_id = check_playlists(&t);
 
   proc_stop(s, t.app);
   CHECK(t.app->reaped && !t.app->killed);
@@ -699,6 +994,13 @@ int main(int argc, char **argv) {
   }
   CHECK(n == 2 && !strcmp(ids[0], "bbbbbbbbbbb") &&
         !strcmp(ids[1], "aaaaaaaaaaa"));
-  puts("D-Bus queue tests passed");
+  // Restart against the same disposable HOME and prove local/imported
+  // playlist state survives a new application process.
+  t.app = proc_spawn(s, "ymtui", app_argv, t.env, true);
+  wait_queue_ready(&t);
+  check_playlist_reload(&t, local_id);
+  proc_stop(s, t.app);
+  CHECK(t.app->reaped && !t.app->killed);
+  puts("D-Bus queue and playlist tests passed");
   return 0;
 }

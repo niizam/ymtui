@@ -1,62 +1,89 @@
 ymtui
 
-Search and play YouTube Music in a terminal. Playback uses Opus in WebM
-and requires a direct stream, a cached track or a local file.
+A terminal YouTube Music player with playlists, artist and album browsing,
+lyrics, local WebM/Opus files and MPRIS support.
 
-Build and run
+Build
 
-  Use a C11 compiler (Clang by default), POSIX make or bmake, and the
-  development files for libcurl 7.66+ and libopus. The source includes
-  miniaudio and hojson. Use a UTF-8 terminal at least 42 by 10.
+  Requires a C11 compiler, POSIX make, libcurl 7.66+ and libopus.
+  miniaudio and hojson are bundled.
 
   FreeBSD    pkg install curl opus
   OpenBSD    pkg_add curl opus
 
-  Use the system make on either BSD. Playback uses OSS on FreeBSD and
-  sndio on OpenBSD. Set LOCALBASE if packages are outside /usr/local.
-
   make
   make check
-  ./ymtui
-  ./ymtui "search terms"
+  ./ymtui [search terms]
   ./ymtui --local
   ./ymtui --video VIDEO_ID
   ./ymtui --list "search terms"    Print tab-separated results
 
-Keys
+  Clang is the default (CC=gcc to override). BSD uses system make;
+  set LOCALBASE for nonstandard package paths. Use a terminal at least
+  42x10. NO_COLOR=1 disables colors.
 
-  /             Edit the last search. Ctrl-U clears it.
-  Enter         Search or play the selected song
-  Esc           Cancel editing
-  j / k         Move down / up
+Controls
+
+  ?             Full key reference
+  /             Search (Ctrl-U clears, Esc cancels)
+  Enter         Search, open or play
+  j/k           Move selection
   Tab           Cycle views
-  l / Q / L     Toggle local files / queue / lyrics
-  Space / x     Pause or resume / stop
-  b / n         Previous / next song
-  Left / Right  Seek back / forward 10 seconds
-  - / +         Change volume by 5%
-  z / R         Toggle shuffle / cycle repeat mode
-  a / p         Add to queue / play next
-  J / K         Move a queue entry down / up
-  r             Remove a queue entry or toggle romanization in Lyrics
-  s             Save or unsave a song
-  d / D         Choose a download path and filename / cancel download
+  l/Q/L/P       Local / queue / lyrics / playlists
+  Space/x       Pause or resume / stop
+  b/n           Previous / next
+  Left/Right    Seek 10 seconds
+  -/+           Volume
+  z/R           Shuffle / repeat
+  a/p           Queue / play next
+  J/K           Reorder queue
+  r             Remove entry / romanize lyrics
+  s             Save or unsave
+  A             Add track to playlist
+  d/D           Download / cancel
   q             Quit
 
-Files and desktop controls
+Playlists
 
-  Downloads default to ~/Music. Audio, queue, saved songs and playback
-  state live in ~/.cache/ytm/. The last song restores paused.
+  c/e/r         Create / rename / delete (y confirms deletion)
+  Enter         Open playlist or play from selected track
+  A             Add track to playlist
+  J/K           Reorder local tracks
+  r/Delete      Remove track, or hide imported track
+  B/Esc         Back to playlists
+  i/u           Import YouTube playlist URL or ID / refresh
+  H/h           Show hidden tracks / restore selected hidden track
 
-  With a D-Bus session, use MPRIS for playback and org.ymtui.Queue for
-  search, queue management, downloads and lyrics. For make check-dbus,
-  install dbus (on OpenBSD its package needs the xbase set).
+  Imported track order and membership are read-only. Hidden video IDs
+  survive refreshes and restarts; failed refreshes retain prior data.
+  Limits: 64 playlists, 2,000 tracks per list, 8,000 total.
 
-  To list methods while ymtui is running, use
+  Playlists play in ordered queue windows; duplicate video IDs play once
+  per cycle. With repeat off, exhaustion requests up to five randomized
+  recommendations, excluding playlist, hidden and recent queue IDs.
+  Shuffle applies to the active window.
 
-  dbus-send --session --print-reply --dest=org.mpris.MediaPlayer2.ymtui \
-    /org/mpris/MediaPlayer2 org.freedesktop.DBus.Introspectable.Introspect
+Artist and album browsing
+
+  i/I           Artist of selected track / artist ID, handle or URL
+  o/O           Album of selected track / album ID or playlist URL
+  v             Switch tracks, browse links and About
+  Enter         Open link or play track
+  C             Save album as an editable local playlist
+  B/Esc         Back
+
+  Artist Top Songs follows Show all and paginates automatically.
+
+Files and desktop control
+
+  Downloads: ~/Music (YMTUI_LIBRARY overrides the library path).
+  State: ~/.cache/ytm/. The last song and materialized queue restore
+  paused; the remaining in-memory playlist snapshot does not persist.
+
+  MPRIS provides playback control; org.ymtui.Queue provides search,
+  queue, playlist, download, lyrics and catalog methods. See LIBRARY-DBUS.
+  Run make check-dbus with dbus installed (OpenBSD: xbase required).
 
 License
 
-  MIT. See LICENSE and the license notices in vendor/.
+  MIT. See LICENSE and vendor license notices.

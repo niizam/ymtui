@@ -1,5 +1,6 @@
 #include "tracks.h"
 #include "queue_bus.h"
+#include "library_bus.h"
 #include "playback.h"
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ const char queue_xml[] =
     "<method name='Move'><arg name='from' type='u'/><arg name='to' "
     "type='u'/></method>"
     "<method name='Clear'/>"
-    "<signal name='QueueChanged'/></interface>";
+    "<signal name='QueueChanged'/>";
 
 static const Queue *queue;
 static const Order *order;
@@ -70,6 +71,7 @@ void queue_bus_init(const Queue *q, const Order *o, const Results *library,
   on_download = save;
 }
 void queue_bus_close(void) {
+  library_bus_close();
   cancel_search(BUS_SEARCH);
   preview_cancel();
 }
@@ -191,7 +193,7 @@ void queue_bus_poll(void) {
     c->serial = 0;
   }
 }
-static Track lookup(const char *id) {
+Track queue_bus_lookup(const char *id) {
   const struct {
     const Track *tracks;
     size_t count;
@@ -219,6 +221,9 @@ static const struct Method {
 
 static bool valid(const Reader *r) { return !r->bad && r->at == r->n; }
 bool queue_bus_call(Call *c) {
+  bool changed;
+  if (library_bus_call(c, &changed))
+    return changed;
   Reader *r = &c->body;
   const char *name = c->member;
   if (strlen(c->sender) >= sizeof search.sender)
@@ -267,7 +272,7 @@ bool queue_bus_call(Call *c) {
     if (!valid(r) || !valid_id(id) || !*dir || !*file || strchr(file, '/') ||
         !strcmp(file, ".") || !strcmp(file, "..") || !strcmp(file, ".webm"))
       goto invalid;
-    Track t = lookup(id);
+    Track t = queue_bus_lookup(id);
     const char *error = on_download(callback_ctx, &t, dir, file);
     if (error)
       bus_error(c, error);
@@ -287,7 +292,7 @@ bool queue_bus_call(Call *c) {
       const char *id = read_text(r);
       if (!valid_id(id))
         goto invalid;
-      t = lookup(id);
+      t = queue_bus_lookup(id);
     } else if (*c->sig == 'u') {
       from = read32(r);
       if (c->sig[1])
