@@ -403,6 +403,41 @@ static bool navigate(int c, size_t *index, size_t last, int page) {
 }
 
 void app_input(App *app, int c) {
+  if (app->help) {
+    switch (c) {
+    case '?':
+    case 27:
+    case 'q':
+      app->help = false;
+      break;
+    case 'j':
+    case KEY_DOWN:
+      app->help_top++;
+      break;
+    case 'k':
+    case KEY_UP:
+      if (app->help_top)
+        app->help_top--;
+      break;
+    case KEY_PGUP:
+      app->help_top = app->help_top > (size_t)app->term.page
+                          ? app->help_top - app->term.page
+                          : 0;
+      break;
+    case KEY_PGDOWN:
+      app->help_top += app->term.page;
+      break;
+    case 'g':
+    case KEY_HOME:
+      app->help_top = 0;
+      break;
+    case 'G':
+    case KEY_END:
+      app->help_top = 1000; /* Clamped by the renderer. */
+      break;
+    }
+    return;
+  }
   *app->notice = 0;
   if (app->dialog.open) {
     dialog_key(&app->dialog, c, app->notice, sizeof app->notice);
@@ -425,6 +460,10 @@ void app_input(App *app, int c) {
     return;
   const Track *selected = list.count ? &list.tracks[*index] : NULL;
   switch (c) {
+  case '?':
+    app->help = true;
+    app->help_top = 0;
+    break;
   case 'Q':
     views_queue(&app->views);
     break;

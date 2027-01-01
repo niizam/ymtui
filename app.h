@@ -24,7 +24,8 @@ typedef struct {
   Views views;
   size_t pos[LYRICS + 1];
   char watch_seed[12];
-  bool waiting;
+  bool waiting, help;
+  size_t help_top;
   Session session;
   bool checkpoint_paused;
   Lyrics lyrics;

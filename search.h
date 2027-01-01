@@ -9,6 +9,7 @@
 typedef struct {
   Results results;
   char query[QUERY_LIMIT], draft[QUERY_LIMIT];
+  size_t cursor;
   bool editing;
 } Search;
 

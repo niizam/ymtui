@@ -157,6 +157,9 @@ void lyrics_draw(Lyrics *l, const Term *t, size_t top) {
       status = l->error;
   }
   int width = t->cols - 4;
+  if (width > 78)
+    width = 78;
+  int margin = (t->cols - width) / 2;
   size_t row = 0;
   l->rows = 0;
   for (int i = 0; i < t->page; i++)
@@ -178,7 +181,7 @@ void lyrics_draw(Lyrics *l, const Term *t, size_t top) {
       const char *cut = wrap_lyric(text, end, width);
       if (row >= top && row < top + (size_t)t->page) {
         term_line(t, (int)(row - top) + 4);
-        printf("  ");
+        printf("\033[%dG", margin + 1);
         const char *q = text;
         while (q < cut) {
           wchar_t wc;
@@ -203,8 +206,8 @@ void lyrics_draw(Lyrics *l, const Term *t, size_t top) {
     if (row >= top && row + 1 < top + (size_t)t->page) {
       term_line(t, (int)(row + 1 - top) + 4);
       term_style(t, TERM_DIM);
-      printf("  ");
-      term_field(l->data.source, t->cols - 3);
+      printf("\033[%dG", margin + 1);
+      term_fit(t, l->data.source, width);
     }
     row += 2;
   }

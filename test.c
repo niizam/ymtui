@@ -485,6 +485,25 @@ static void ui_state_tests(void) {
   assert(!strcmp(search->query, "hi"));
   assert(!search_edit(search, 27));
   assert(!search->editing);
+  strcpy(search->query, "aÉ日b");
+  search_begin_edit(search);
+  assert(search->cursor == strlen(search->draft));
+  search_edit(search, KEY_LEFT);
+  search_edit(search, KEY_LEFT);
+  assert(search->cursor == strlen("aÉ"));
+  search_edit(search, KEY_DELETE);
+  assert(!strcmp(search->draft, "aÉb"));
+  search_edit(search, 127);
+  assert(!strcmp(search->draft, "ab"));
+  assert(search->cursor == 1);
+  search_edit(search, 'X');
+  assert(!strcmp(search->draft, "aXb"));
+  search_edit(search, KEY_HOME);
+  search_edit(search, '>');
+  search_edit(search, KEY_END);
+  search_edit(search, '<');
+  assert(search_edit(search, 13));
+  assert(!strcmp(search->query, ">aXb<"));
   search_set_video(search, "iqmwMQW0alQ");
   assert(search->results.count == 1 &&
          !strcmp(search->results.tracks[0].id, "iqmwMQW0alQ") &&

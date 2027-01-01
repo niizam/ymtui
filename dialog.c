@@ -87,47 +87,54 @@ void dialog_key(Dialog *d, int c, char *notice, size_t nsize) {
   }
 }
 
+static void dialog_border(const Term *t, int w, bool bottom) {
+  term_style(t, TERM_ACCENT);
+  fputs(t->unicode ? (bottom ? "╰" : "╭") : "+", stdout);
+  for (int k = 0; k < w - 2; k++)
+    fputs(t->unicode ? "─" : "-", stdout);
+  fputs(t->unicode ? (bottom ? "╯" : "╮") : "+", stdout);
+  term_style(t, TERM_RESET);
+}
+
 void dialog_draw(const Dialog *d, const Term *t) {
   int w = t->cols - 4 < 90 ? t->cols - 4 : 90, margin = (t->cols - w) / 2,
       top = (t->rows - 9) / 2 + 1;
-  const char *labels[] = {"Download Opus / WebM",
-                          d->track.title,
+  char heading[560];
+  snprintf(heading, sizeof heading, "DOWNLOAD / %s", d->track.title);
+  const char *labels[] = {"",
+                          heading,
                           "Folder",
                           d->folder,
                           "Filename",
                           d->filename,
-                          d->error,
-                          "Tab switch   Ctrl-U clear",
-                          "Enter save   Esc cancel"};
+                          *d->error ? d->error : "Tab switch   Ctrl-U clear",
+                          "Enter save   Esc cancel",
+                          ""};
   int active_row = d->edit_name ? 5 : 3;
-  int caret = 0;
+  int caret = margin + 3;
   for (int j = 0; j < 9; j++) {
     printf("\033[%d;%dH", top + j, margin + 1);
-    term_style(t, TERM_SELECT);
-    printf("  ");
+    if (j == 0 || j == 8) {
+      dialog_border(t, w, j == 8);
+      continue;
+    }
+    term_style(t, TERM_ACCENT);
+    fputs(t->unicode ? "│" : "|", stdout);
+    term_style(t, TERM_PANEL);
+    putchar(' ');
     if (j == active_row) {
-      term_style(t, TERM_RESET);
       const char *text = labels[j];
-      size_t end = d->cursor[d->edit_name], start = end;
-      int space = w - 5;
-      while (start) {
-        size_t prev = utf8_prev(text, start);
-        wchar_t ch;
-        int width =
-            mbtowc(&ch, text + prev, start - prev) > 0 ? wcwidth(ch) : 1;
-        if (width < 0)
-          width = 1;
-        if (width > space)
-          break;
-        space -= width;
-        start = prev;
-      }
-      caret = margin + 3 + w - 5 - space;
-      term_field(text + start, w - 4);
+      size_t end = d->cursor[d->edit_name];
+      size_t start = term_window(text, end, w - 5);
+      caret += term_width(text + start, end - start);
       term_style(t, TERM_SELECT);
+      term_field(text + start, w - 4);
     } else
-      term_field(labels[j], w - 4);
-    printf("  ");
+      term_fit(t, labels[j], w - 4);
+    term_style(t, TERM_PANEL);
+    putchar(' ');
+    term_style(t, TERM_ACCENT);
+    fputs(t->unicode ? "│" : "|", stdout);
     term_style(t, TERM_RESET);
   }
   printf("\033[%d;%dH\033[?25h", top + active_row, caret);

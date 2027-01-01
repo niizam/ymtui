@@ -8,6 +8,9 @@ Build and run
   Use a C11 compiler (Clang by default), POSIX make or bmake, and the
   development files for libcurl 7.66+ and libopus. The source includes
   miniaudio and hojson. Use a UTF-8 terminal at least 42 by 10.
+  The track inspector appears on wider terminals (110 by 20 or larger).
+  Set NO_COLOR=1 to use a monochrome interface; non-UTF-8 locales use
+  ASCII decorations. Press ? for a scrollable keyboard reference.
 
   FreeBSD    pkg install curl opus
   OpenBSD    pkg_add curl opus
@@ -27,7 +30,11 @@ Keys
 
   /             Edit the last search. Ctrl-U clears it.
   Enter         Search or play the selected song
-  Esc           Cancel editing
+  Left / Right  Move the search cursor while editing
+  Home / End    Move to beginning / end of search
+  Ctrl-U        Clear search
+  Esc           Cancel editing or close help
+  ?             Show keyboard reference
   j / k         Move down / up
   Tab           Cycle views
   l / Q / L     Toggle local files / queue / lyrics
