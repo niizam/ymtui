@@ -83,3 +83,18 @@ Files and desktop controls
 License
 
   MIT. See LICENSE and the license notices in vendor/.
+
+
+Imported playlists
+
+  In the Playlists directory, i opens an import dialog for a YouTube Music
+  or YouTube playlist URL or raw list ID. Imports contain metadata only.
+  u refreshes the selected imported playlist on demand; a failed or incomplete
+  lookup keeps the previous snapshot. No upstream edits are made.
+  Imported membership and order are read-only. r/Delete hides the selected
+  video ID locally (all its occurrences); H toggles visibility of hidden rows,
+  and h restores the selected hidden video. Hidden IDs persist through refresh
+  and restarts, even if a video disappears and later reappears. Local names
+  may be renamed and the local import may be deleted. Imports are limited to
+  2,000 entries per playlist and 8,000 total; oversize imports are rejected,
+  never silently truncated.

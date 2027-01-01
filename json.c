@@ -208,18 +208,31 @@ const char *str(Json *obj, const char *key) {
   Json *v = get(obj, key);
   return v && v->type == HOJSON_TYPE_STRING ? v->text : "";
 }
-long long json_integer(Json *obj, const char *key) {
+bool json_integer_checked(Json *obj, const char *key, long long *out) {
   Json *v = get(obj, key);
   if (!v)
-    return 0;
-  if (v->type == HOJSON_TYPE_INTEGER)
-    return v->integer;
-  if (v->type != HOJSON_TYPE_STRING)
-    return 0;
+    return false;
+  if (v->type == HOJSON_TYPE_INTEGER) {
+    *out = v->integer;
+    return true;
+  }
+  if (v->type != HOJSON_TYPE_STRING || !*v->text)
+    return false;
+  const char *digits = v->text + (*v->text == '-');
+  if (!*digits || strspn(digits, "0123456789") != strlen(digits))
+    return false;
   char *end;
   errno = 0;
   long long n = strtoll(v->text, &end, 10);
-  return errno || *end ? 0 : n;
+  if (errno || *end)
+    return false;
+  *out = n;
+  return true;
+}
+
+long long json_integer(Json *obj, const char *key) {
+  long long out = 0;
+  return json_integer_checked(obj, key, &out) ? out : 0;
 }
 
 char *json_quote(const char *s) {

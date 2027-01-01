@@ -1,6 +1,7 @@
 #ifndef YMTUI_APP_H
 #define YMTUI_APP_H
 
+#include "browse.h"
 #include "dialog.h"
 #include "lyrics.h"
 #include "playlist_ui.h"
@@ -17,6 +18,8 @@ typedef struct {
   size_t count;
 } List;
 
+enum MetadataAction { META_NONE, META_IMPORT, META_REFRESH };
+
 typedef struct App {
   Search search;
   Results saved, local;
@@ -28,6 +31,13 @@ typedef struct App {
   PlaylistId playlist_id;
   size_t playlist_index;
   PlaylistDialog playlist_dialog;
+  bool playlist_show_hidden, playlist_filter_valid;
+  Track *playlist_filtered;
+  size_t playlist_filtered_count;
+  uint64_t playlist_filter_revision;
+  PlaylistId playlist_filter_id;
+  enum MetadataAction metadata_action;
+  PlaylistId metadata_playlist;
   char watch_seed[12];
   bool waiting, help;
   size_t help_top;
@@ -40,6 +50,9 @@ typedef struct App {
 } App;
 
 List app_view(App *app);
+const char *app_import_playlist(App *app, const char *input);
+const char *app_refresh_playlist(App *app, PlaylistId id);
+size_t app_playlist_physical(const App *app, const Playlist *p, size_t index);
 size_t app_saved_index(const App *app, const Track *t);
 void app_start(App *app, bool start_local);
 bool app_navigate(int key, size_t *index, size_t last, int page);

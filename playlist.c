@@ -17,10 +17,38 @@ static const char invalid_track[] = "Invalid playlist track";
 static const char invalid_name[] = "Enter a valid playlist name";
 static const char duplicate[] = "Playlist name already exists";
 static const char full[] = "Playlist library full";
+static const char readonly[] = "Imported playlist membership is read-only";
+
+static bool source_valid(const char *source) {
+  size_t n = strlen(source);
+  return n == 0 || (n < PLAYLIST_SOURCE_SIZE &&
+                    strspn(source, "0123456789abcdefghijklmnopqrstuvwxyz"
+                                   "ABCDEFGHIJKLMNOPQRSTUVWXYZ_-") == n);
+}
+
+static size_t hidden_index(const Playlist *p, const char *id) {
+  for (size_t i = 0; i < p->hidden_count; i++)
+    if (!strcmp(p->hidden[i], id))
+      return i;
+  return p->hidden_count;
+}
+
+bool playlist_hidden(const Playlist *p, const char *id) {
+  return hidden_index(p, id) < p->hidden_count;
+}
+
+size_t playlist_hidden_rows(const Playlist *p) {
+  size_t n = 0;
+  for (size_t i = 0; i < p->count; i++)
+    n += playlist_hidden(p, p->tracks[i].id);
+  return n;
+}
 
 void playlist_free(PlaylistSet *set) {
-  for (size_t i = 0; i < set->count; i++)
+  for (size_t i = 0; i < set->count; i++) {
     free(set->items[i].tracks);
+    free(set->items[i].hidden);
+  }
   free(set->items);
   *set = (PlaylistSet){0};
 }
@@ -76,7 +104,9 @@ static bool track_valid(const Track *t) {
          memchr(t->artists, 0, sizeof t->artists) &&
          memchr(t->album, 0, sizeof t->album) &&
          memchr(t->duration, 0, sizeof t->duration) &&
-         memchr(t->thumbnail, 0, sizeof t->thumbnail);
+         memchr(t->thumbnail, 0, sizeof t->thumbnail) &&
+         memchr(t->artist_id, 0, sizeof t->artist_id) &&
+         memchr(t->album_id, 0, sizeof t->album_id);
 }
 
 static bool set_valid(const PlaylistSet *set) {
@@ -89,9 +119,20 @@ static bool set_valid(const PlaylistSet *set) {
         playlist_find(set, p->id) != i || !memchr(p->name, 0, sizeof p->name) ||
         !name_valid(p->name) || name_exists(set, p->name, p->id) ||
         p->count > PLAYLIST_TRACK_LIMIT || (p->count && !p->tracks) ||
-        p->count > PLAYLIST_TOTAL_TRACK_LIMIT - total)
+        p->count > PLAYLIST_TOTAL_TRACK_LIMIT - total ||
+        !memchr(p->source, 0, sizeof p->source) || !source_valid(p->source) ||
+        p->hidden_count > PLAYLIST_HIDDEN_LIMIT ||
+        (p->hidden_count && (!p->hidden || !*p->source)))
       return false;
     total += p->count;
+    if (*p->source)
+      for (size_t j = 0; j < i; j++)
+        if (!strcmp(set->items[j].source, p->source))
+          return false;
+    for (size_t j = 0; j < p->hidden_count; j++)
+      if (!memchr(p->hidden[j], 0, sizeof p->hidden[j]) ||
+          !valid_id(p->hidden[j]) || hidden_index(p, p->hidden[j]) != j)
+        return false;
     for (size_t j = 0; j < p->count; j++)
       if (!track_valid(&p->tracks[j]))
         return false;
@@ -110,6 +151,7 @@ bool playlist_clone(const PlaylistSet *set, PlaylistSet *draft) {
     Playlist *q = &draft->items[draft->count++];
     *q = *p;
     q->tracks = NULL;
+    q->hidden = NULL;
     if (p->count) {
       q->tracks = malloc(p->count * sizeof *q->tracks);
       if (!q->tracks) {
@@ -117,6 +159,14 @@ bool playlist_clone(const PlaylistSet *set, PlaylistSet *draft) {
         return false;
       }
       memcpy(q->tracks, p->tracks, p->count * sizeof *q->tracks);
+    }
+    if (p->hidden_count) {
+      q->hidden = malloc(p->hidden_count * sizeof *q->hidden);
+      if (!q->hidden) {
+        playlist_free(draft);
+        return false;
+      }
+      memcpy(q->hidden, p->hidden, p->hidden_count * sizeof *q->hidden);
     }
   }
   return true;
@@ -146,11 +196,13 @@ static bool write_track(FILE *f, const Track *t) {
   return fputs("{\"type\":\"track\"", f) >= 0 && field(f, "id", t->id) &&
          field(f, "title", t->title) && field(f, "artists", t->artists) &&
          field(f, "album", t->album) && field(f, "duration", t->duration) &&
-         field(f, "thumbnail", t->thumbnail) && fputs("}\n", f) >= 0;
+         field(f, "thumbnail", t->thumbnail) &&
+         field(f, "artist_id", t->artist_id) &&
+         field(f, "album_id", t->album_id) && fputs("}\n", f) >= 0;
 }
 
 static bool write_set(FILE *f, const PlaylistSet *set) {
-  if (fprintf(f, "{\"version\":1,\"next_id\":\"%" PRIu32 "\"}\n",
+  if (fprintf(f, "{\"version\":2,\"next_id\":\"%" PRIu32 "\"}\n",
               set->next_id) < 0)
     return false;
   for (size_t i = 0; i < set->count; i++) {
@@ -158,10 +210,15 @@ static bool write_set(FILE *f, const PlaylistSet *set) {
     if (fprintf(f,
                 "{\"type\":\"playlist\",\"id\":\"%" PRIu32 "\",\"count\":%zu",
                 p->id, p->count) < 0 ||
-        !field(f, "name", p->name) || fputs("}\n", f) < 0)
+        !field(f, "name", p->name) || !field(f, "source", p->source) ||
+        fprintf(f, ",\"hidden_count\":%zu}\n", p->hidden_count) < 0)
       return false;
     for (size_t j = 0; j < p->count; j++)
       if (!write_track(f, &p->tracks[j]))
+        return false;
+    for (size_t j = 0; j < p->hidden_count; j++)
+      if (fputs("{\"type\":\"hidden\"", f) < 0 ||
+          !field(f, "id", p->hidden[j]) || fputs("}\n", f) < 0)
         return false;
   }
   return true;
@@ -197,8 +254,10 @@ const char *playlist_commit(PlaylistSet *set, PlaylistSet *draft) {
     return "Invalid playlist library";
   if (!store(draft))
     return storage;
+  uint64_t revision = set->revision + 1;
   playlist_free(set);
   *set = *draft;
+  set->revision = revision;
   *draft = (PlaylistSet){0};
   return NULL;
 }
@@ -228,15 +287,20 @@ static bool read_track(Json *j, Track *t) {
          copy_field(j, "album", t->album, sizeof t->album) &&
          copy_field(j, "duration", t->duration, sizeof t->duration) &&
          copy_field(j, "thumbnail", t->thumbnail, sizeof t->thumbnail) &&
+         (!get(j, "artist_id") ||
+          copy_field(j, "artist_id", t->artist_id, sizeof t->artist_id)) &&
+         (!get(j, "album_id") ||
+          copy_field(j, "album_id", t->album_id, sizeof t->album_id)) &&
          track_valid(t);
 }
 
 static bool read_set(FILE *f, PlaylistSet *set) {
   char line[LINE_LIMIT];
   JsonDoc header = read_doc(f, line);
-  long long next = json_integer(header.root, "next_id");
-  bool ok = json_integer(header.root, "version") == 1 &&
-            get(header.root, "next_id") && next >= 0 && next <= UINT32_MAX;
+  long long next = 0, version = 0;
+  bool ok = json_integer_checked(header.root, "next_id", &next) &&
+            json_integer_checked(header.root, "version", &version) &&
+            (version == 1 || version == 2) && next >= 0 && next <= UINT32_MAX;
   json_free(&header);
   if (!ok)
     return false;
@@ -249,20 +313,29 @@ static bool read_set(FILE *f, PlaylistSet *set) {
     if (ungetc(c, f) == EOF || set->count == PLAYLIST_LIMIT)
       return false;
     JsonDoc rec = read_doc(f, line);
-    long long id = json_integer(rec.root, "id");
-    long long count = json_integer(rec.root, "count");
+    long long id = 0, count = 0, hidden = 0;
+    bool numbers = json_integer_checked(rec.root, "id", &id) &&
+                   json_integer_checked(rec.root, "count", &count) &&
+                   (version == 1 ||
+                    json_integer_checked(rec.root, "hidden_count", &hidden));
     Playlist p = {0};
-    ok = !strcmp(str(rec.root, "type"), "playlist") && id > 0 &&
+    ok = numbers && !strcmp(str(rec.root, "type"), "playlist") && id > 0 &&
          id <= UINT32_MAX && get(rec.root, "count") && count >= 0 &&
          count <= PLAYLIST_TRACK_LIMIT &&
          (size_t)count <= PLAYLIST_TOTAL_TRACK_LIMIT - total &&
          copy_field(rec.root, "name", p.name, sizeof p.name) &&
-         name_valid(p.name);
+         name_valid(p.name) &&
+         (version == 1 ||
+          (copy_field(rec.root, "source", p.source, sizeof p.source) &&
+           source_valid(p.source) && get(rec.root, "hidden_count") &&
+           hidden >= 0 && hidden <= PLAYLIST_HIDDEN_LIMIT &&
+           (!hidden || *p.source)));
     json_free(&rec);
     if (!ok)
       return false;
     p.id = (PlaylistId)id;
     p.count = (size_t)count;
+    p.hidden_count = (size_t)hidden;
     Playlist *more = realloc(set->items, (set->count + 1) * sizeof *more);
     if (!more)
       return false;
@@ -275,6 +348,19 @@ static bool read_set(FILE *f, PlaylistSet *set) {
     for (size_t j = 0; j < entry->count; j++) {
       JsonDoc row = read_doc(f, line);
       ok = read_track(row.root, &entry->tracks[j]);
+      json_free(&row);
+      if (!ok)
+        return false;
+    }
+    if (entry->hidden_count &&
+        !(entry->hidden = calloc(entry->hidden_count, sizeof *entry->hidden)))
+      return false;
+    for (size_t j = 0; j < entry->hidden_count; j++) {
+      JsonDoc row = read_doc(f, line);
+      ok = !strcmp(str(row.root, "type"), "hidden") &&
+           copy_field(row.root, "id", entry->hidden[j],
+                      sizeof entry->hidden[j]) &&
+           valid_id(entry->hidden[j]);
       json_free(&row);
       if (!ok)
         return false;
@@ -381,6 +467,7 @@ const char *playlist_delete(PlaylistSet *set, PlaylistId id) {
   if (!playlist_clone(set, &draft))
     return allocation;
   free(draft.items[i].tracks);
+  free(draft.items[i].hidden);
   draft.count--;
   memmove(draft.items + i, draft.items + i + 1,
           (draft.count - i) * sizeof *draft.items);
@@ -391,6 +478,8 @@ const char *playlist_add(PlaylistSet *set, PlaylistId id, const Track *track) {
   const Playlist *p = playlist_get_const(set, id);
   if (!p)
     return missing;
+  if (*p->source)
+    return readonly;
   if (!track_valid(track))
     return invalid_track;
   if (p->count == PLAYLIST_TRACK_LIMIT ||
@@ -414,6 +503,8 @@ const char *playlist_remove(PlaylistSet *set, PlaylistId id, size_t index) {
   const Playlist *p = playlist_get_const(set, id);
   if (!p)
     return missing;
+  if (*p->source)
+    return readonly;
   if (index >= p->count)
     return invalid_track;
   PlaylistSet draft;
@@ -431,6 +522,8 @@ const char *playlist_move(PlaylistSet *set, PlaylistId id, size_t from,
   const Playlist *p = playlist_get_const(set, id);
   if (!p)
     return missing;
+  if (*p->source)
+    return readonly;
   if (from >= p->count || to >= p->count)
     return invalid_track;
   if (from == to)
@@ -447,5 +540,149 @@ const char *playlist_move(PlaylistSet *set, PlaylistId id, size_t from,
     memmove(q->tracks + to + 1, q->tracks + to,
             (from - to) * sizeof *q->tracks);
   q->tracks[to] = t;
+  return publish(set, &draft);
+}
+
+static bool tracks_valid(const Track *tracks, size_t count) {
+  if (count > PLAYLIST_TRACK_LIMIT || (count && !tracks))
+    return false;
+  for (size_t i = 0; i < count; i++)
+    if (!track_valid(&tracks[i]))
+      return false;
+  return true;
+}
+
+static bool replace_tracks(Playlist *p, const Track *tracks, size_t count) {
+  Track *copy = count ? malloc(count * sizeof *copy) : NULL;
+  if (count && !copy)
+    return false;
+  if (count)
+    memcpy(copy, tracks, count * sizeof *copy);
+  free(p->tracks);
+  p->tracks = copy;
+  p->count = count;
+  return true;
+}
+
+/* Remote titles are metadata, not trusted filenames. Normalize controls and
+   truncate on a UTF-8 boundary, leaving room for a duplicate-name suffix. */
+static void snapshot_name(const PlaylistSet *set, const char *name,
+                          char out[PLAYLIST_NAME_SIZE]) {
+  char base[PLAYLIST_NAME_SIZE - 12] = {0};
+  size_t n = strlen(name);
+  if (n >= sizeof base) {
+    n = sizeof base - 1;
+    while (n && ((unsigned char)name[n] & 0xc0) == 0x80)
+      n--;
+  }
+  for (size_t i = 0; i < n; i++)
+    base[i] = (unsigned char)name[i] < 32 || name[i] == 127 ? ' ' : name[i];
+  if (!name_valid(base))
+    strcpy(base, "Untitled playlist");
+  strcpy(out, base);
+  for (unsigned suffix = 2; name_exists(set, out, 0); suffix++)
+    snprintf(out, PLAYLIST_NAME_SIZE, "%s (%u)", base, suffix);
+}
+
+const char *playlist_snapshot(PlaylistSet *set, const char *name,
+                              const char *source, const Track *tracks,
+                              size_t count, PlaylistId *id) {
+  if (!set->ready)
+    return unavailable;
+  if (!source || !source_valid(source) || !name || !tracks_valid(tracks, count))
+    return "Invalid playlist snapshot";
+  if (set->count == PLAYLIST_LIMIT || !set->next_id ||
+      count > PLAYLIST_TOTAL_TRACK_LIMIT - track_total(set))
+    return full;
+  for (size_t i = 0; *source && i < set->count; i++)
+    if (!strcmp(source, set->items[i].source))
+      return "Playlist already imported; refresh it instead";
+  PlaylistSet draft;
+  if (!playlist_clone(set, &draft))
+    return allocation;
+  Playlist *more = realloc(draft.items, (draft.count + 1) * sizeof *more);
+  if (!more) {
+    playlist_free(&draft);
+    return allocation;
+  }
+  draft.items = more;
+  PlaylistId new_id = draft.next_id++;
+  Playlist *p = &draft.items[draft.count++];
+  *p = (Playlist){.id = new_id};
+  snapshot_name(set, name, p->name);
+  strcpy(p->source, source);
+  if (!replace_tracks(p, tracks, count)) {
+    playlist_free(&draft);
+    return allocation;
+  }
+  const char *error = publish(set, &draft);
+  if (!error && id)
+    *id = new_id;
+  return error;
+}
+
+const char *playlist_refresh(PlaylistSet *set, PlaylistId id,
+                             const char *source, const Track *tracks,
+                             size_t count) {
+  const Playlist *p = playlist_get_const(set, id);
+  if (!p)
+    return missing;
+  if (!source || !*p->source || strcmp(p->source, source))
+    return "Playlist source has changed";
+  if (!tracks_valid(tracks, count))
+    return "Invalid playlist snapshot";
+  if (count > PLAYLIST_TOTAL_TRACK_LIMIT - (track_total(set) - p->count))
+    return full;
+  PlaylistSet draft;
+  if (!playlist_clone(set, &draft))
+    return allocation;
+  if (!replace_tracks(playlist_get(&draft, id), tracks, count)) {
+    playlist_free(&draft);
+    return allocation;
+  }
+  return publish(set, &draft);
+}
+
+const char *playlist_set_hidden(PlaylistSet *set, PlaylistId id,
+                                const char *video_id, bool hidden) {
+  const Playlist *p = playlist_get_const(set, id);
+  if (!p)
+    return missing;
+  if (!*p->source)
+    return "Only imported playlists have hidden tracks";
+  if (!video_id || !valid_id(video_id))
+    return invalid_track;
+  size_t i = hidden_index(p, video_id);
+  if ((i < p->hidden_count) == hidden)
+    return NULL;
+  if (hidden) {
+    bool found = false;
+    for (size_t j = 0; j < p->count; j++)
+      if (!strcmp(p->tracks[j].id, video_id)) {
+        found = true;
+        break;
+      }
+    if (!found)
+      return invalid_track;
+    if (p->hidden_count == PLAYLIST_HIDDEN_LIMIT)
+      return "Hidden track limit reached";
+  }
+  PlaylistSet draft;
+  if (!playlist_clone(set, &draft))
+    return allocation;
+  Playlist *q = playlist_get(&draft, id);
+  if (hidden) {
+    void *more = realloc(q->hidden, (q->hidden_count + 1) * sizeof *q->hidden);
+    if (!more) {
+      playlist_free(&draft);
+      return allocation;
+    }
+    q->hidden = more;
+    strcpy(q->hidden[q->hidden_count++], video_id);
+  } else {
+    q->hidden_count--;
+    memmove(q->hidden + i, q->hidden + i + 1,
+            (q->hidden_count - i) * sizeof *q->hidden);
+  }
   return publish(set, &draft);
 }

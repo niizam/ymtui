@@ -9,11 +9,49 @@
 #include <time.h>
 #include <unistd.h>
 
-List app_view(App *app) {
-  if (app->views.current == PLAYLISTS) {
-    const Playlist *p = app_playlist(app);
-    return p ? (List){p->tracks, p->count} : (List){0};
+/* Remote membership stays intact; only the visible projection omits hidden IDs.
+   Rebuild it after a successful mutation, not on each playback redraw. */
+static List visible_playlist(App *app, const Playlist *p) {
+  if (!p)
+    return (List){0};
+  if (!*p->source || app->playlist_show_hidden || !p->hidden_count)
+    return (List){p->tracks, p->count};
+  if (!app->playlist_filter_valid || app->playlist_filter_id != p->id ||
+      app->playlist_filter_revision != app->playlists.revision) {
+    Track *copy = p->count
+                      ? realloc(app->playlist_filtered, p->count * sizeof *copy)
+                      : app->playlist_filtered;
+    if (p->count && !copy) {
+      snprintf(app->notice, sizeof app->notice,
+               "Cannot allocate playlist view");
+      app->playlist_filter_valid = false;
+      return (List){0};
+    }
+    app->playlist_filtered = copy;
+    size_t n = 0;
+    for (size_t i = 0; i < p->count; i++)
+      if (!playlist_hidden(p, p->tracks[i].id))
+        copy[n++] = p->tracks[i];
+    app->playlist_filtered_count = n;
+    app->playlist_filter_id = p->id;
+    app->playlist_filter_revision = app->playlists.revision;
+    app->playlist_filter_valid = true;
   }
+  return (List){app->playlist_filtered, app->playlist_filtered_count};
+}
+
+size_t app_playlist_physical(const App *app, const Playlist *p, size_t index) {
+  if (app->playlist_show_hidden || !*p->source)
+    return index < p->count ? index : p->count;
+  for (size_t i = 0; i < p->count; i++)
+    if (!playlist_hidden(p, p->tracks[i].id) && index-- == 0)
+      return i;
+  return p->count;
+}
+
+List app_view(App *app) {
+  if (app->views.current == PLAYLISTS)
+    return visible_playlist(app, app_playlist(app));
   if (app->views.current == QUEUE)
     return (List){app->queue.tracks, app->queue.count};
   if (app->views.current == LYRICS)
@@ -625,6 +663,67 @@ void app_start(App *app, bool start_local) {
     app->search.editing = true;
 }
 
+const char *app_import_playlist(App *app, const char *input) {
+  char source[BROWSE_ID_SIZE];
+  if (!browse_playlist_id(input, source))
+    return "Enter a YouTube playlist URL or list ID";
+  if (app->metadata_action != META_NONE || browse_pending())
+    return "Metadata request already running";
+  for (size_t i = 0; i < app->playlists.count; i++)
+    if (!strcmp(app->playlists.items[i].source, source))
+      return "Playlist already imported; refresh it instead";
+  if (!browse_start(BROWSE_PLAYLIST, source, NULL))
+    return "Cannot start playlist lookup";
+  app->metadata_action = META_IMPORT;
+  snprintf(app->notice, sizeof app->notice, "Importing playlist metadata...");
+  return NULL;
+}
+
+const char *app_refresh_playlist(App *app, PlaylistId id) {
+  const Playlist *p = playlist_get_const(&app->playlists, id);
+  if (!p || !*p->source)
+    return "Select an imported playlist to refresh";
+  if (app->metadata_action != META_NONE || browse_pending())
+    return "Metadata request already running";
+  if (!browse_start(BROWSE_PLAYLIST, p->source, NULL))
+    return "Cannot start playlist refresh";
+  app->metadata_action = META_REFRESH;
+  app->metadata_playlist = id;
+  snprintf(app->notice, sizeof app->notice, "Refreshing playlist metadata...");
+  return NULL;
+}
+
+static bool poll_metadata(App *app) {
+  BrowseResult result = {0};
+  if (app->metadata_action == META_NONE || !browse_poll(&result))
+    return false;
+  const enum MetadataAction action = app->metadata_action;
+  PlaylistId id = app->metadata_playlist;
+  app->metadata_action = META_NONE;
+  app->metadata_playlist = 0;
+  const char *error = *result.error ? result.error : NULL;
+  if (!error) {
+    if (action == META_IMPORT)
+      error = playlist_snapshot(&app->playlists, result.title, result.id,
+                                result.tracks, result.count, &id);
+    else
+      error = playlist_refresh(&app->playlists, id, result.id, result.tracks,
+                               result.count);
+  }
+  if (error)
+    snprintf(app->notice, sizeof app->notice, "%s", error);
+  else {
+    if (action == META_IMPORT && app->views.current == PLAYLISTS)
+      playlist_open(app, id);
+    const Playlist *p = playlist_get_const(&app->playlists, id);
+    snprintf(app->notice, sizeof app->notice, "%s: %zu tracks, %zu hidden",
+             action == META_IMPORT ? "Imported" : "Refreshed", result.count,
+             p ? playlist_hidden_rows(p) : 0);
+  }
+  browse_free(&result);
+  return true;
+}
+
 static bool poll_playback(App *app) {
   bool finished;
   enum SaveStatus status;
@@ -643,7 +742,8 @@ static bool poll_playback(App *app) {
       set_saved(app, *now, true);
     // Cache hits skip the player request that resolves --video metadata.
     size_t i = queue_find(&app->queue, now->id);
-    if (i < app->queue.count && memcmp(&app->queue.tracks[i], now, sizeof *now)) {
+    if (i < app->queue.count &&
+        memcmp(&app->queue.tracks[i], now, sizeof *now)) {
       app->queue.tracks[i] = *now;
       store_queue(app);
     }
@@ -683,15 +783,14 @@ static bool poll_up_next(App *app) {
 }
 
 static bool poll_remote_controls(const App *app) {
-  bool can_play = *app->session.track.id || app->queue.count ||
-                  playback_current();
+  bool can_play =
+      *app->session.track.id || app->queue.count || playback_current();
   bool wrap = app->order.repeat == REPEAT_ALL;
   bool can_next =
       order_next(&app->queue, &app->order, wrap, false) < app->queue.count ||
       watch_pending();
-  bool can_previous =
-      order_previous(&app->queue, (Order *)&app->order, false) <
-      app->queue.count;
+  bool can_previous = order_previous(&app->queue, (Order *)&app->order, false) <
+                      app->queue.count;
   return mpris_poll(can_play, can_next, can_previous);
 }
 
@@ -699,6 +798,8 @@ bool app_poll(App *app) {
   // Poll every source even when another has already requested a redraw.
   bool dirty = false;
   if (poll_playback(app))
+    dirty = true;
+  if (poll_metadata(app))
     dirty = true;
   if (poll_up_next(app))
     dirty = true;
@@ -717,5 +818,7 @@ void app_close(App *app) {
   mpris_close();
   watch_cancel();
   lyrics_free(&app->lyrics);
+  browse_cancel();
+  free(app->playlist_filtered);
   playlist_free(&app->playlists);
 }

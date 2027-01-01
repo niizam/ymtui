@@ -16,6 +16,7 @@ bool is_array(Json *value);
 size_t length(Json *array);
 const char *str(Json *object, const char *key);
 long long json_integer(Json *object, const char *key);
+bool json_integer_checked(Json *object, const char *key, long long *out);
 // Returns a heap string including the surrounding quotes.
 char *json_quote(const char *s);
 #endif

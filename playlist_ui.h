@@ -12,7 +12,8 @@ enum PlaylistDialogMode {
   PL_DIALOG_RENAME,
   PL_DIALOG_DELETE,
   PL_DIALOG_ADD,
-  PL_DIALOG_CREATE_ADD
+  PL_DIALOG_CREATE_ADD,
+  PL_DIALOG_IMPORT
 };
 
 typedef struct {
@@ -25,6 +26,7 @@ typedef struct {
 
 const Playlist *app_playlist(const struct App *app);
 bool playlist_directory(const struct App *app);
+void playlist_open(struct App *app, PlaylistId id);
 void playlist_prompt(struct App *app, enum PlaylistDialogMode mode,
                      const Playlist *playlist);
 bool playlist_dialog_key(struct App *app, int key);

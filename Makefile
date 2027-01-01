@@ -45,7 +45,7 @@ playlist_ui.o: term.h views.h search.h lyrics.h state.h dialog.h watch.h
 main.o ui.o: ui.h
 engine.o playback.o json.o test.o state.o watch.o roman.o playlist.o browse.o browse_test.o: json.h
 engine.o playback.o roman.o watch.o browse.o: http_buffer.h
-browse.o browse_test.o: browse.h
+main.o app.o ui.o playlist_ui.o browse.o browse_test.o: browse.h
 json.o: vendor/hojson.h
 output.o audio.o: output.h vendor/miniaudio.h
 

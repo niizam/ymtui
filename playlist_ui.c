@@ -46,12 +46,13 @@ static void add_dialog(App *app, const Track *track) {
         playlist_find(&app->playlists, app->playlist_id);
 }
 
-static void open_playlist(App *app, PlaylistId id) {
+void playlist_open(App *app, PlaylistId id) {
   if (playlist_find(&app->playlists, id) == app->playlists.count)
     return;
   views_remember(&app->views);
   app->views.current = PLAYLISTS;
   app->playlist_id = id;
+  app->playlist_show_hidden = false;
   app->playlist_index = playlist_find(&app->playlists, id);
   app->pos[PLAYLISTS] = 0;
 }
@@ -61,6 +62,7 @@ static void close_playlist(App *app) {
   if (i < app->playlists.count)
     app->playlist_index = i;
   app->playlist_id = 0;
+  app->playlist_show_hidden = false;
   directory_index(app);
 }
 
@@ -99,8 +101,10 @@ static bool edit_input(PlaylistDialog *d, int key) {
   }
   default:
     if (key >= 32 && key < 256) {
-      if (n + 1 >= PLAYLIST_NAME_SIZE) {
-        strcpy(d->error, "Playlist name is too long");
+      size_t capacity =
+          d->mode == PL_DIALOG_IMPORT ? sizeof d->input : PLAYLIST_NAME_SIZE;
+      if (n + 1 >= capacity) {
+        strcpy(d->error, "Input is too long");
         return false;
       }
       memmove(d->input + d->cursor + 1, d->input + d->cursor,
@@ -158,6 +162,13 @@ bool playlist_dialog_key(App *app, int key) {
     if (!error)
       notice(app, NULL, "Added to playlist");
     break;
+  case PL_DIALOG_IMPORT:
+    if (!enter) {
+      edit_input(d, key);
+      return true;
+    }
+    error = app_import_playlist(app, d->input);
+    break;
   case PL_DIALOG_CREATE:
   case PL_DIALOG_CREATE_ADD:
   case PL_DIALOG_RENAME:
@@ -175,7 +186,7 @@ bool playlist_dialog_key(App *app, int key) {
                               &id);
       if (!error) {
         if (app->views.current == PLAYLISTS && !add)
-          open_playlist(app, id);
+          playlist_open(app, id);
         notice(app, NULL,
                add ? "Created playlist and added track" : "Playlist created");
       }
@@ -217,6 +228,16 @@ bool playlist_ui_key(App *app, int key, const Track *selected) {
                      app->term.page))
       return true;
     switch (key) {
+    case 'i':
+      playlist_prompt(app, PL_DIALOG_IMPORT, NULL);
+      return true;
+    case 'u':
+      if (i < app->playlists.count) {
+        const char *err = app_refresh_playlist(app, app->playlists.items[i].id);
+        if (err)
+          notice(app, err, "");
+      }
+      return true;
     case 'c':
       playlist_prompt(app, PL_DIALOG_CREATE, NULL);
       return true;
@@ -228,7 +249,7 @@ bool playlist_ui_key(App *app, int key, const Track *selected) {
       if (i < app->playlists.count) {
         p = &app->playlists.items[i];
         if (key == 10 || key == 13)
-          open_playlist(app, p->id);
+          playlist_open(app, p->id);
         else
           playlist_prompt(app, key == 'e' ? PL_DIALOG_RENAME : PL_DIALOG_DELETE,
                           p);
@@ -249,18 +270,49 @@ bool playlist_ui_key(App *app, int key, const Track *selected) {
   case 'e':
     playlist_prompt(app, PL_DIALOG_RENAME, p);
     return true;
+  case 'u':
+    error = app_refresh_playlist(app, p->id);
+    if (error)
+      notice(app, error, "");
+    return true;
+  case 'H':
+    if (*p->source) {
+      app->playlist_show_hidden = !app->playlist_show_hidden;
+      *i = 0;
+      notice(app, NULL,
+             app->playlist_show_hidden ? "Showing hidden tracks; h restores"
+                                       : "Hidden tracks excluded");
+    }
+    return true;
+  case 'h':
+    if (*p->source && selected && playlist_hidden(p, selected->id))
+      notice(app,
+             playlist_set_hidden(&app->playlists, p->id, selected->id, false),
+             "Restored track to playlist");
+    return true;
   case 'r':
   case KEY_DELETE:
-    if (*i < p->count) {
-      error = playlist_remove(&app->playlists, p->id, *i);
-      notice(app, error, "Removed from playlist");
-      p = app_playlist(app);
-      if (*i >= p->count)
-        *i = p->count ? p->count - 1 : 0;
+    if (selected) {
+      bool imported = *p->source != 0;
+      if (imported)
+        error = playlist_set_hidden(&app->playlists, p->id, selected->id, true);
+      else
+        error = playlist_remove(&app->playlists, p->id,
+                                app_playlist_physical(app, p, *i));
+      notice(app, error,
+             imported ? "Track hidden; H shows hidden tracks"
+                      : "Removed from playlist");
+      List visible = app_view(app);
+      if (*i >= visible.count)
+        *i = visible.count ? visible.count - 1 : 0;
     }
     return true;
   case 'J':
   case 'K':
+    if (*p->source) {
+      notice(app, "Imported playlist membership is read-only", "");
+      return true;
+    }
     if (*i < p->count && (key == 'J' ? *i + 1 < p->count : *i > 0)) {
       size_t to = key == 'J' ? *i + 1 : *i - 1;
       error = playlist_move(&app->playlists, p->id, *i, to);
@@ -291,13 +343,14 @@ void playlist_directory_draw(App *app) {
       if (!app->playlists.count && i == 0) {
         term_style(t, TERM_DIM);
         fputs(" ", stdout);
-        term_fit(t, "No playlists yet. Press c to create one.", t->cols - 2);
+        term_fit(t, "No playlists yet. c create / i import", t->cols - 2);
       }
       continue;
     }
     const Playlist *p = &app->playlists.items[k];
     term_style(t, k == cur ? TERM_SELECT : TERM_DIM);
-    printf(" %s %2zu ", k == cur ? (t->unicode ? "›" : ">") : " ", k + 1);
+    printf(" %s%c%2zu ", k == cur ? (t->unicode ? "›" : ">") : " ",
+           *p->source ? '~' : ' ', k + 1);
     if (k != cur)
       term_style(t, TERM_BOLD);
     term_fit(t, p->name, width);
@@ -328,11 +381,14 @@ void playlist_dialog_draw(const App *app) {
   bool choose = d->mode == PL_DIALOG_ADD;
   bool erase = d->mode == PL_DIALOG_DELETE;
   bool edit = !choose && !erase;
+  bool importing = d->mode == PL_DIALOG_IMPORT;
   const char *title = choose                            ? "ADD TO PLAYLIST"
                       : erase                           ? "DELETE PLAYLIST?"
                       : d->mode == PL_DIALOG_RENAME     ? "RENAME PLAYLIST"
                       : d->mode == PL_DIALOG_CREATE_ADD ? "CREATE & ADD TRACK"
                                                         : "NEW PLAYLIST";
+  if (importing)
+    title = "IMPORT YOUTUBE PLAYLIST";
   size_t first = d->choice / 4 * 4;
   int caret = left + 2;
   for (int row = 0; row < 9; row++) {
@@ -366,7 +422,7 @@ void playlist_dialog_draw(const App *app) {
       if (row == 3 && erase)
         label = "All playlist entries will be removed.";
       if (row == 3 && edit)
-        label = "Name";
+        label = importing ? "YouTube playlist URL or list ID" : "Name";
       if (row == 2 && d->mode == PL_DIALOG_CREATE_ADD)
         label = d->track.title;
       if (row == 6)
@@ -375,9 +431,10 @@ void playlist_dialog_draw(const App *app) {
                 : edit    ? "Ctrl-U clear   Left/Right edit"
                           : "";
       if (row == 7)
-        label = erase    ? "y Delete   n/Esc Cancel"
-                : choose ? "j/k Select  Enter Add  Esc Cancel"
-                         : "Enter Save   Esc Cancel";
+        label = erase       ? "y Delete   n/Esc Cancel"
+                : choose    ? "j/k Select  Enter Add  Esc Cancel"
+                : importing ? "Enter Import   Esc Cancel"
+                            : "Enter Save   Esc Cancel";
       term_fit(t, label, w - 4);
     }
     term_style(t, TERM_PANEL);

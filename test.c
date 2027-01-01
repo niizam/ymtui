@@ -1,18 +1,18 @@
-#include "state.h"
-#include "playlist.h"
-#include <unistd.h>
 #include "engine.h"
-#include "views.h"
-#include "watch.h"
-#include "roman.h"
 #include "json.h"
 #include "lyrics.h"
+#include "playlist.h"
+#include "roman.h"
 #include "search.h"
+#include "state.h"
 #include "term.h"
+#include "views.h"
+#include "watch.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define BEGIN                                                                  \
   "{\"contents\":{\"tabbedSearchResultsRenderer\":{\"tabs\":[{"                \
@@ -36,6 +36,7 @@ static void view_tests(void);
 static void roman_tests(void);
 static void ui_state_tests(void);
 static void playlist_tests(void);
+static void import_tests(void);
 int main(void) {
   JsonDoc doc =
       json_parse("{\"title\":\"\\u00c9tude \\ud83c\\udfb5\","
@@ -76,6 +77,7 @@ int main(void) {
   roman_tests();
   ui_state_tests();
   playlist_tests();
+  import_tests();
   puts("engine tests passed");
 }
 
@@ -361,24 +363,27 @@ static bool roman_expect_sample;
 static char *roman_fixture(const char *url, char error[160]) {
   (void)error;
   roman_requests++;
-  const char *prefix =
-      "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&q=";
+  const char *prefix = "https://clients5.google.com/translate_a/"
+                       "single?client=dict-chrome-ex&sl=auto&q=";
   const char *suffix = "&dj=1&ie=UTF-8&oe=UTF-8&dt=rm";
   assert(!strncmp(url, prefix, strlen(prefix)));
   assert(strlen(url) <= ROMAN_URL_LIMIT);
   assert(!strcmp(url + strlen(url) - strlen(suffix), suffix));
   if (roman_expect_sample) {
     assert(!strcmp(
-        url, "https://clients5.google.com/translate_a/single?client=dict-chrome-ex&sl=auto&q="
+        url, "https://clients5.google.com/translate_a/"
+             "single?client=dict-chrome-ex&sl=auto&q="
              "%E3%81%8A%E3%81%AF%E3%82%88%E3%81%86%20%7C%20"
              "%E4%BD%A0%E5%A5%BD%EF%BC%8C%E4%B8%96%E7%95%8C%E3%80%82%20%7C%20"
              "%EC%95%88%EB%85%95%ED%95%98%EC%84%B8%EC%9A%94"
              "&dj=1&ie=UTF-8&oe=UTF-8&dt=rm"));
-    return strcpy(malloc(strlen(slurp("tests/roman.json")) + 1), slurp("tests/roman.json"));
+    return strcpy(malloc(strlen(slurp("tests/roman.json")) + 1),
+                  slurp("tests/roman.json"));
   }
   // Echo one romanized word per segment, and support the numeric separator.
   const char *sep = strstr(url, "9876543210") ? "9876543210" : "|";
-  const char *encoded = strcmp(sep, "|") == 0 ? "%20%7C%20" : "%209876543210%20";
+  const char *encoded =
+      strcmp(sep, "|") == 0 ? "%20%7C%20" : "%209876543210%20";
   size_t parts = 1;
   for (const char *p = url; (p = strstr(p, encoded)); p += strlen(encoded))
     parts++;
@@ -398,8 +403,7 @@ static char *roman_fixture(const char *url, char error[160]) {
 }
 static void roman_tests(void) {
   char *parsed = parse_roman(slurp("tests/roman.json"));
-  assert(parsed &&
-         !strcmp(parsed, "Ohayō | Nǐ hǎo, shìjiè. | annyeonghaseyo"));
+  assert(parsed && !strcmp(parsed, "Ohayō | Nǐ hǎo, shìjiè. | annyeonghaseyo"));
   free(parsed);
   assert(!parse_roman("invalid"));
   assert(!parse_roman("{\"sentences\":[{}]}"));
@@ -588,6 +592,90 @@ static void playlist_tests(void) {
   f = fopen(path, "r");
   assert(f && fgetc(f) == '{' && fgetc(f) == EOF && !fclose(f));
   playlist_free(&set);
+  const char *files[] = {"/.cache/ytm/playlists", "/.cache/ytm", "/.cache", ""};
+  for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+    snprintf(path, sizeof path, "%s%s", dir, files[i]);
+    assert(!remove(path));
+  }
+  if (old)
+    setenv("HOME", old, 1);
+  else
+    unsetenv("HOME");
+  free(old);
+}
+
+static void import_tests(void) {
+  char dir[] = "/tmp/ymtui-import-XXXXXX";
+  assert(mkdtemp(dir));
+  const char *home = getenv("HOME");
+  char *old = home ? strdup(home) : NULL;
+  assert(!setenv("HOME", dir, 1));
+  PlaylistSet set = {0};
+  assert(!playlist_load(&set));
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/.cache/ytm/playlists", dir);
+  FILE *f = fopen(path, "w");
+  assert(
+      f &&
+      fputs(
+          "{\"version\":1,\"next_id\":\"2\"}\n"
+          "{\"type\":\"playlist\",\"id\":\"1\",\"count\":0,\"name\":\"Old\"}\n",
+          f) >= 0 &&
+      !fclose(f));
+  assert(!playlist_load(&set) && set.count == 1 && !*set.items[0].source);
+  const size_t count = 297;
+  Track *tracks = calloc(count, sizeof *tracks);
+  assert(tracks);
+  for (size_t i = 0; i < count; i++) {
+    snprintf(tracks[i].id, sizeof tracks[i].id, "test%07zu", i);
+    snprintf(tracks[i].title, sizeof tracks[i].title, "Synthetic %zu", i);
+    strcpy(tracks[i].artist_id, "UCsynthetic");
+    strcpy(tracks[i].album_id, "MPREsynthetic");
+  }
+  tracks[count - 1] = tracks[0]; // source order and duplicates survive import
+  PlaylistId id = 0;
+  assert(!playlist_snapshot(&set, "Old", "PLsynthetic", tracks, count, &id));
+  assert(id == 2 && set.count == 2);
+  const Playlist *p = playlist_get_const(&set, id);
+  assert(p && p->count == count && !strcmp(p->name, "Old (2)") &&
+         !strcmp(p->source, "PLsynthetic"));
+  assert(
+      playlist_snapshot(&set, "Duplicate", "PLsynthetic", tracks, count, NULL));
+  assert(playlist_add(&set, id, tracks) && playlist_remove(&set, id, 0) &&
+         playlist_move(&set, id, 0, 1));
+  assert(!playlist_set_hidden(&set, id, tracks[0].id, true));
+  p = playlist_get_const(&set, id);
+  assert(p->hidden_count == 1 && playlist_hidden_rows(p) == 2);
+  assert(!playlist_rename(&set, id, "Local name"));
+  assert(!playlist_refresh(&set, id, "PLsynthetic", tracks + 1, 1));
+  p = playlist_get_const(&set, id);
+  assert(p->hidden_count == 1 && playlist_hidden_rows(p) == 0);
+  assert(playlist_refresh(&set, id, "PLwrong", tracks, count));
+  playlist_free(&set);
+  assert(!playlist_load(&set));
+  p = playlist_get_const(&set, id);
+  assert(p->count == 1 && p->hidden_count == 1 &&
+         !strcmp(p->name, "Local name"));
+  assert(!playlist_refresh(&set, id, "PLsynthetic", tracks, count));
+  p = playlist_get_const(&set, id);
+  assert(p->count == count && playlist_hidden_rows(p) == 2 &&
+         !strcmp(p->tracks[0].artist_id, "UCsynthetic") &&
+         !strcmp(p->tracks[0].album_id, "MPREsynthetic"));
+  assert(!playlist_set_hidden(&set, id, tracks[0].id, false));
+  assert(playlist_hidden_rows(playlist_get_const(&set, id)) == 0);
+  assert(!setenv("HOME", "/dev/null", 1));
+  assert(playlist_set_hidden(&set, id, tracks[0].id, true));
+  assert(playlist_hidden_rows(playlist_get_const(&set, id)) == 0);
+  assert(!setenv("HOME", dir, 1));
+  playlist_free(&set);
+  assert(!playlist_load(&set) && playlist_get_const(&set, id)->count == count);
+  playlist_free(&set);
+  f = fopen(path, "w");
+  assert(f && fputs("{\"version\":2,\"next_id\":\"bad\"}\n", f) >= 0 &&
+         !fclose(f));
+  assert(playlist_load(&set) && !set.ready);
+  playlist_free(&set);
+  free(tracks);
   const char *files[] = {"/.cache/ytm/playlists", "/.cache/ytm", "/.cache", ""};
   for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
     snprintf(path, sizeof path, "%s%s", dir, files[i]);

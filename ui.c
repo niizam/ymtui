@@ -94,7 +94,16 @@ static int draw_search_bar(const App *app) {
   term_style(t, TERM_ACCENT);
   fputs(" / ", stdout);
   const char *text = app->search.editing ? app->search.draft : view_title(app);
-  bool busy = searching(UI_SEARCH);
+  char context[256];
+  const Playlist *pl = app_playlist(app);
+  if (!app->search.editing && app->views.current == PLAYLISTS && pl &&
+      *pl->source) {
+    snprintf(context, sizeof context, "%s / imported / %zu hidden%s", pl->name,
+             playlist_hidden_rows(pl),
+             app->playlist_show_hidden ? " (shown)" : "");
+    text = context;
+  }
+  bool busy = searching(UI_SEARCH) || browse_pending();
   int width = t->cols - 5 - (busy && t->cols >= 55 ? 12 : 0);
   term_style(t, app->search.editing ? TERM_SELECT : TERM_BOLD);
   fputs(" ", stdout);
@@ -113,7 +122,7 @@ static int draw_search_bar(const App *app) {
   if (busy && t->cols >= 55) {
     at(2, t->cols - 10);
     term_style(t, TERM_ALERT);
-    fputs(" searching", stdout);
+    fputs(browse_pending() ? "  loading" : " searching", stdout);
   }
   return 5 + caret;
 }
@@ -124,8 +133,12 @@ static const char *empty_message(const App *app) {
                            : "Your queue is empty. Press a on a song.";
   if (app->views.current == SAVED)
     return "No saved tracks yet. Press s on a song.";
-  if (app->views.current == PLAYLISTS)
-    return "This playlist is empty.";
+  if (app->views.current == PLAYLISTS) {
+    const Playlist *p = app_playlist(app);
+    return p && p->count && *p->source
+               ? "All tracks hidden. Press H to view them."
+               : "This playlist is empty.";
+  }
   if (app->views.current == LOCAL)
     return "No downloads found in YMTUI_LIBRARY.";
   if (searching(UI_SEARCH))
@@ -156,12 +169,13 @@ static const char *empty_hint(const App *app) {
 static void draw_list(App *app, List v, size_t cur, int width) {
   const Term *t = &app->term;
   // Keep title readable: artist joins at medium sizes, album on wide tables.
-  int left = width - 16, artist = width >= 60 ? left / 3 : 0,
+  int digits = v.count >= 1000 ? 4 : 3;
+  int left = width - 16 - (digits - 3), artist = width >= 60 ? left / 3 : 0,
       album = width >= 86 ? left / 4 : 0, title = left - artist - album;
   size_t first = cur / (size_t)t->page * (size_t)t->page;
   term_line(t, 3);
   term_style(t, TERM_DIM);
-  fputs("     # ", stdout);
+  printf("   %*s ", digits, "#");
   term_field("TRACK", title);
   term_field("ARTIST", artist);
   term_field("ALBUM", album);
@@ -191,6 +205,9 @@ static void draw_list(App *app, List v, size_t cur, int width) {
     if (app->views.current == QUEUE)
       marker =
           !strcmp(track->id, app->order.current) ? '>' : app->queue.kind[k];
+    else if (app->views.current == PLAYLISTS && app_playlist(app) &&
+             playlist_hidden(app_playlist(app), track->id))
+      marker = '!';
     else if (app_saved_index(app, track) < app->saved.count)
       marker = '*';
     term_style(t, focused ? TERM_SELECT : TERM_DIM);
@@ -199,7 +216,7 @@ static void draw_list(App *app, List v, size_t cur, int width) {
       fputs("●", stdout);
     else
       putchar(marker);
-    printf("%3zu ", k + 1);
+    printf("%*zu ", digits, k + 1);
     if (!focused)
       term_style(t, TERM_BOLD);
     term_fit(t, track->title, title - 1);
@@ -372,7 +389,9 @@ static void draw_footer(const App *app, List v, size_t cur) {
     term_fit(t, app->notice, t->cols - 4);
   } else if (playlist_directory(app) && app->playlists.count) {
     const Playlist *p = &app->playlists.items[app->playlist_index];
-    snprintf(summary, sizeof summary, "%s  /  %zu tracks", p->name, p->count);
+    snprintf(summary, sizeof summary, "%s / %s / %zu tracks%s", p->name,
+             *p->source ? "Imported" : "Local", p->count,
+             *p->source ? " (u refresh)" : "");
     term_style(t, TERM_DIM);
     printf(" %s ", t->unicode ? "›" : ">");
     term_fit(t, summary, t->cols - 4);
@@ -403,11 +422,16 @@ static void draw_footer(const App *app, List v, size_t cur) {
   static const Hint browse[] = {
       {"Enter", "play"}, {"a", "queue"},    {"A", "playlist"}, {"s", "save"},
       {"p", "next"},     {"d", "download"}, {"Tab", "views"}};
-  static const Hint playlists[] = {
-      {"Enter", "open"}, {"c", "create"}, {"e", "rename"}, {"r", "delete"}};
+  static const Hint playlists[] = {{"Enter", "open"}, {"i", "import"},
+                                   {"c", "create"},   {"u", "refresh"},
+                                   {"e", "rename"},   {"r", "delete"}};
   static const Hint playlist_tracks[] = {{"Enter", "play"}, {"r", "remove"},
                                          {"B", "back"},     {"J/K", "move"},
                                          {"A", "playlist"}, {"e", "rename"}};
+  static const Hint imported_tracks[] = {{"Enter", "play"}, {"r", "hide"},
+                                         {"H", "hidden"},   {"h", "restore"},
+                                         {"u", "refresh"},  {"B", "back"}};
+
   static const Hint controls[] = {{"/", "find"},    {"Space", "pause"},
                                   {"+/-", "vol"},   {"b/n", "skip"},
                                   {"z", "shuffle"}, {"R", "repeat"}};
@@ -426,6 +450,8 @@ static void draw_footer(const App *app, List v, size_t cur) {
     case PLAYLISTS:
       if (playlist_directory(app))
         HINTS(t, t->rows - 1, playlists, &help);
+      else if (app_playlist(app) && *app_playlist(app)->source)
+        HINTS(t, t->rows - 1, imported_tracks, &help);
       else
         HINTS(t, t->rows - 1, playlist_tracks, &help);
       break;
@@ -467,7 +493,9 @@ static void draw_help(App *app) {
       {"PLAYLISTS", ""},
       {"A", "Add track to playlist"},
       {"c / e", "Create / rename"},
-      {"r / Delete", "Delete list or track"},
+      {"r / Delete", "Delete or hide track"},
+      {"i / u", "Import / refresh list"},
+      {"H / h", "Show hidden / restore"},
       {"J / K", "Reorder playlist"},
       {"B / Esc", "Back to playlists"},
       {"d / D", "Download / cancel"},
