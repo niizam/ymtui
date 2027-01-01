@@ -38,6 +38,7 @@ Keys
   j / k         Move down / up
   Tab           Cycle views
   l / Q / L     Toggle local files / queue / lyrics
+  P             Toggle Playlists
   Space / x     Pause or resume / stop
   b / n         Previous / next song
   Left / Right  Seek back / forward 10 seconds
@@ -47,8 +48,23 @@ Keys
   J / K         Move a queue entry down / up
   r             Remove a queue entry or toggle romanization in Lyrics
   s             Save or unsave a song
+  A             Add a selected song to a playlist
   d / D         Choose a download path and filename / cancel download
   q             Quit
+
+Playlists
+
+  Press P or Tab to reach Playlists. Use c to create a playlist, e to
+  rename it, r or Delete to delete it (confirm with y), and Enter to open
+  it. Press A on a track in Songs, Saved, Local, Queue or a playlist to
+  choose a playlist or create one. In a playlist, use r or Delete to
+  remove the selected track, J/K to reorder, Enter to play that track,
+  and B or Esc to return to your playlist directory. Enter retains the
+  normal selected-song playback behavior. Playlist entries can repeat a
+  song. Playlist names must be unique; the library supports up to 64
+  playlists, 2000 entries per playlist and 8000 entries across all lists.
+  Each successful edit is saved to ~/.cache/ytm/playlists immediately;
+  a failed save leaves the previous library intact.
 
 Files and desktop controls
 

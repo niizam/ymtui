@@ -24,7 +24,8 @@ static void badge(const Term *t, const char *text, bool active) {
 }
 
 static const char *view_name(enum View v) {
-  static const char *names[] = {"Songs", "Saved", "Local", "Queue", "Lyrics"};
+  static const char *names[] = {"Songs", "Saved",  "Local",
+                                "Queue", "Lyrics", "Playlists"};
   return names[v];
 }
 
@@ -35,18 +36,23 @@ static void draw_tabs(const App *app) {
   fputs(t->unicode ? " ◆ ymtui " : " * ymtui ", stdout);
   term_style(t, TERM_RESET);
   int used = 9;
-  for (enum View v = SONGS; v <= LYRICS; v++) {
+  static const enum View tabs[] = {SONGS,     SAVED, LOCAL,
+                                   PLAYLISTS, QUEUE, LYRICS};
+  for (size_t i = 0; i < sizeof tabs / sizeof *tabs; i++) {
+    enum View v = tabs[i];
     char title[32];
-    size_t n = v == SONGS   ? app->search.results.count
-               : v == SAVED ? app->saved.count
-                            : app->queue.count;
-    if (t->cols >= 66 && (v == SONGS || v == SAVED || v == QUEUE))
+    size_t n = v == SONGS       ? app->search.results.count
+               : v == SAVED     ? app->saved.count
+               : v == PLAYLISTS ? app->playlists.count
+                                : app->queue.count;
+    if (t->cols >= 80 &&
+        (v == SONGS || v == SAVED || v == QUEUE || v == PLAYLISTS))
       snprintf(title, sizeof title, "%s %zu", view_name(v), n);
     else
       snprintf(title, sizeof title, "%s", view_name(v));
-    /* At the minimum size, all five tabs still fit. */
-    if (t->cols < 52) {
-      const char *short_names[] = {"Find", "Saved", "Local", "Queue", "Lyr"};
+    /* At the minimum size, all six tabs still fit. */
+    if (t->cols < 58) {
+      const char *short_names[] = {"Find", "Save", "File", "Q", "Lyr", "List"};
       snprintf(title, sizeof title, "%s", short_names[v]);
     }
     badge(t, title, app->views.current == v);
@@ -70,6 +76,12 @@ static const char *view_title(const App *app) {
     return "Local downloads";
   case SAVED:
     return "Your saved tracks";
+  case PLAYLISTS: {
+    const Playlist *p = app_playlist(app);
+    return p ? p->name : "Your playlists";
+  }
+  case VIEW_COUNT:
+    break;
   case SONGS:
     return *app->search.query ? app->search.query : "Search songs and artists";
   }
@@ -112,6 +124,8 @@ static const char *empty_message(const App *app) {
                            : "Your queue is empty. Press a on a song.";
   if (app->views.current == SAVED)
     return "No saved tracks yet. Press s on a song.";
+  if (app->views.current == PLAYLISTS)
+    return "This playlist is empty.";
   if (app->views.current == LOCAL)
     return "No downloads found in YMTUI_LIBRARY.";
   if (searching(UI_SEARCH))
@@ -130,6 +144,8 @@ static const char *empty_hint(const App *app) {
     return "Tab to browse other views";
   case LOCAL:
     return "d on a track to choose a download";
+  case PLAYLISTS:
+    return "A on a song adds it to a playlist";
   case QUEUE:
     return "p play next   a add to queue";
   default:
@@ -316,8 +332,10 @@ static void draw_footer(const App *app, List v, size_t cur) {
   char summary[1100], count[40];
   term_line(t, t->rows - 5);
   rule(t, t->cols - 1);
-  if (selected) {
-    snprintf(count, sizeof count, " %zu / %zu ", cur + 1, v.count);
+  if (selected || (playlist_directory(app) && app->playlists.count)) {
+    snprintf(count, sizeof count, " %zu / %zu ",
+             selected ? cur + 1 : app->playlist_index + 1,
+             selected ? v.count : app->playlists.count);
     at(t->rows - 5, t->cols - (int)strlen(count));
     term_style(t, TERM_DIM);
     fputs(count, stdout);
@@ -352,6 +370,12 @@ static void draw_footer(const App *app, List v, size_t cur) {
     term_style(t, TERM_ALERT);
     fputs(" ! ", stdout);
     term_fit(t, app->notice, t->cols - 4);
+  } else if (playlist_directory(app) && app->playlists.count) {
+    const Playlist *p = &app->playlists.items[app->playlist_index];
+    snprintf(summary, sizeof summary, "%s  /  %zu tracks", p->name, p->count);
+    term_style(t, TERM_DIM);
+    printf(" %s ", t->unicode ? "›" : ">");
+    term_fit(t, summary, t->cols - 4);
   } else if (selected) {
     snprintf(summary, sizeof summary, "%s  /  %s%s%s", selected->title,
              selected->artists, *selected->album ? "  /  " : "",
@@ -376,9 +400,14 @@ static void draw_footer(const App *app, List v, size_t cur) {
   static const Hint queue[] = {{"Enter", "play"}, {"J/K", "move"},
                                {"r", "remove"},   {"p", "next"},
                                {"C", "clear"},    {"Q", "back"}};
-  static const Hint browse[] = {{"Enter", "play"}, {"a", "queue"},
-                                {"s", "save"},     {"p", "next"},
-                                {"d", "download"}, {"Tab", "views"}};
+  static const Hint browse[] = {
+      {"Enter", "play"}, {"a", "queue"},    {"A", "playlist"}, {"s", "save"},
+      {"p", "next"},     {"d", "download"}, {"Tab", "views"}};
+  static const Hint playlists[] = {
+      {"Enter", "open"}, {"c", "create"}, {"e", "rename"}, {"r", "delete"}};
+  static const Hint playlist_tracks[] = {{"Enter", "play"}, {"r", "remove"},
+                                         {"B", "back"},     {"J/K", "move"},
+                                         {"A", "playlist"}, {"e", "rename"}};
   static const Hint controls[] = {{"/", "find"},    {"Space", "pause"},
                                   {"+/-", "vol"},   {"b/n", "skip"},
                                   {"z", "shuffle"}, {"R", "repeat"}};
@@ -393,6 +422,12 @@ static void draw_footer(const App *app, List v, size_t cur) {
       break;
     case QUEUE:
       HINTS(t, t->rows - 1, queue, &help);
+      break;
+    case PLAYLISTS:
+      if (playlist_directory(app))
+        HINTS(t, t->rows - 1, playlists, &help);
+      else
+        HINTS(t, t->rows - 1, playlist_tracks, &help);
       break;
     default:
       HINTS(t, t->rows - 1, browse, &help);
@@ -415,6 +450,7 @@ static void draw_help(App *app) {
       {"g/G, Home/End", "First / last"},
       {"Tab", "Cycle views"},
       {"l / Q / L", "Local/Queue/Lyrics"},
+      {"P", "Playlists"},
       {"PLAYBACK", ""},
       {"Enter", "Play selected track"},
       {"Space / x", "Pause / stop"},
@@ -428,6 +464,12 @@ static void draw_help(App *app) {
       {"r / C", "Remove / clear (Queue)"},
       {"r", "Romanize (Lyrics)"},
       {"s", "Save / unsave track"},
+      {"PLAYLISTS", ""},
+      {"A", "Add track to playlist"},
+      {"c / e", "Create / rename"},
+      {"r / Delete", "Delete list or track"},
+      {"J / K", "Reorder playlist"},
+      {"B / Esc", "Back to playlists"},
       {"d / D", "Download / cancel"},
       {"q / Ctrl-C", "Quit player"},
   };
@@ -493,6 +535,8 @@ void ui_draw(App *app) {
     fputs("  ", stdout);
     term_fit(t, now ? now->title : "Nothing playing", t->cols - 3);
     lyrics_draw(&app->lyrics, t, selected);
+  } else if (playlist_directory(app)) {
+    playlist_directory_draw(app);
   } else {
     bool side = t->cols >= 110 && t->rows >= 20;
     int width = side ? t->cols - 34 : t->cols;
@@ -504,8 +548,10 @@ void ui_draw(App *app) {
   draw_footer(app, list, selected);
   if (app->dialog.open)
     dialog_draw(&app->dialog, t);
+  playlist_dialog_draw(app);
   term_style(t, TERM_RESET);
-  if (app->search.editing && !app->dialog.open) {
+  if (app->search.editing && !app->dialog.open &&
+      app->playlist_dialog.mode == PL_DIALOG_NONE) {
     at(2, caret);
     fputs("\033[?25h", stdout);
   }

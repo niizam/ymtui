@@ -10,6 +10,10 @@
 #include <unistd.h>
 
 List app_view(App *app) {
+  if (app->views.current == PLAYLISTS) {
+    const Playlist *p = app_playlist(app);
+    return p ? (List){p->tracks, p->count} : (List){0};
+  }
   if (app->views.current == QUEUE)
     return (List){app->queue.tracks, app->queue.count};
   if (app->views.current == LYRICS)
@@ -182,6 +186,12 @@ static Track resolve_track(const App *app, Track t, size_t index) {
     size_t j = track_index(list->tracks, list->count, t.id);
     if (j < list->count)
       return list->tracks[j];
+  }
+  for (size_t i = 0; i < app->playlists.count; i++) {
+    const Playlist *p = &app->playlists.items[i];
+    size_t j = track_index(p->tracks, p->count, t.id);
+    if (j < p->count)
+      return p->tracks[j];
   }
   if (!strcmp(app->session.track.id, t.id))
     return app->session.track;
@@ -369,8 +379,8 @@ static void mpris_pause(void *ctx, bool pause) { set_paused(ctx, pause); }
 static void mpris_stop_cb(void *ctx) { stop_track(ctx); }
 
 // In a list the cursor selects a track. In Lyrics it selects the top row.
-static bool navigate(int c, size_t *index, size_t last, int page) {
-  size_t step = (size_t)page;
+bool app_navigate(int c, size_t *index, size_t last, int page) {
+  size_t step = page > 0 ? (size_t)page : 1;
   switch (c) {
   case 'g':
   case KEY_HOME:
@@ -439,6 +449,8 @@ void app_input(App *app, int c) {
     return;
   }
   *app->notice = 0;
+  if (playlist_dialog_key(app, c))
+    return;
   if (app->dialog.open) {
     dialog_key(&app->dialog, c, app->notice, sizeof app->notice);
     return;
@@ -449,6 +461,8 @@ void app_input(App *app, int c) {
     return;
   }
 
+  if (playlist_directory(app) && playlist_ui_key(app, c, NULL))
+    return;
   List list = app_view(app);
   size_t *index = &app->pos[app->views.current];
   size_t last = list.count ? list.count - 1 : 0;
@@ -456,9 +470,13 @@ void app_input(App *app, int c) {
     last = app->lyrics.rows > (size_t)app->term.page
                ? app->lyrics.rows - (size_t)app->term.page
                : 0;
-  if (navigate(c, index, last, app->term.page))
+  if (*index > last)
+    *index = last;
+  if (app_navigate(c, index, last, app->term.page))
     return;
   const Track *selected = list.count ? &list.tracks[*index] : NULL;
+  if (playlist_ui_key(app, c, selected))
+    return;
   switch (c) {
   case '?':
     app->help = true;
@@ -574,6 +592,9 @@ void app_start(App *app, bool start_local) {
   srand((unsigned)time(NULL) ^ (unsigned)getpid());
   if (!state_load(&app->queue, &app->saved))
     strcpy(app->notice, "Could not restore all queue or saved entries");
+  const char *playlist_error = playlist_load(&app->playlists);
+  if (playlist_error)
+    snprintf(app->notice, sizeof app->notice, "%s", playlist_error);
   app->session.volume = player.volume;
   if (!session_load(&app->session))
     strcpy(app->notice, "Cannot restore ~/.cache/ytm/state");
@@ -696,4 +717,5 @@ void app_close(App *app) {
   mpris_close();
   watch_cancel();
   lyrics_free(&app->lyrics);
+  playlist_free(&app->playlists);
 }

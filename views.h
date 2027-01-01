@@ -1,7 +1,7 @@
 #ifndef YMTUI_VIEWS_H
 #define YMTUI_VIEWS_H
 
-enum View { SONGS, SAVED, LOCAL, QUEUE, LYRICS };
+enum View { SONGS, SAVED, LOCAL, QUEUE, LYRICS, PLAYLISTS, VIEW_COUNT };
 // origin is the Songs or Local view where the current cycle started.
 typedef struct {
   enum View current, origin, queue_back;
@@ -36,6 +36,9 @@ static inline void views_cycle(Views *v) {
     v->current = SAVED;
     break;
   case SAVED:
+    v->current = PLAYLISTS;
+    break;
+  case PLAYLISTS:
     views_queue(v);
     break;
   case QUEUE:
@@ -43,6 +46,9 @@ static inline void views_cycle(Views *v) {
     break;
   case LYRICS:
     v->current = v->origin;
+    break;
+  case VIEW_COUNT:
+    v->current = SONGS;
     break;
   }
 }

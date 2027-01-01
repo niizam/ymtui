@@ -1,4 +1,5 @@
 #include "state.h"
+#include "playlist.h"
 #include <unistd.h>
 #include "engine.h"
 #include "views.h"
@@ -34,6 +35,7 @@ static void queue_tests(void);
 static void view_tests(void);
 static void roman_tests(void);
 static void ui_state_tests(void);
+static void playlist_tests(void);
 int main(void) {
   JsonDoc doc =
       json_parse("{\"title\":\"\\u00c9tude \\ud83c\\udfb5\","
@@ -73,6 +75,7 @@ int main(void) {
   view_tests();
   roman_tests();
   ui_state_tests();
+  playlist_tests();
   puts("engine tests passed");
 }
 
@@ -287,6 +290,8 @@ static void view_tests(void) {
     views_cycle(&v);
     assert(v.current == SAVED);
     views_cycle(&v);
+    assert(v.current == PLAYLISTS);
+    views_cycle(&v);
     assert(v.current == QUEUE);
     views_cycle(&v);
     assert(v.current == LYRICS);
@@ -333,6 +338,14 @@ static void view_tests(void) {
     assert(v.current == LYRICS);
     views_cycle(&v);
     assert(v.current == o);
+
+    views_cycle(&v);
+    views_cycle(&v);
+    assert(v.current == PLAYLISTS);
+    views_queue(&v);
+    assert(v.current == QUEUE);
+    views_queue(&v);
+    assert(v.current == PLAYLISTS);
 
     // Changing the underlying view changes where Tab returns.
     enum View other = o == SONGS ? LOCAL : SONGS;
@@ -522,4 +535,67 @@ static void ui_state_tests(void) {
   assert(!strcmp(lyrics_title(l), "Lyrics of the current track"));
   lyrics_free(l);
   free(l);
+}
+
+static void playlist_tests(void) {
+  char dir[] = "/tmp/ymtui-playlists-XXXXXX";
+  assert(mkdtemp(dir));
+  const char *home = getenv("HOME");
+  char *old = home ? strdup(home) : NULL;
+  assert(!setenv("HOME", dir, 1));
+  PlaylistSet set = {0};
+  assert(!playlist_load(&set) && set.ready && !set.count);
+  PlaylistId a, b, c;
+  Track one = track("aaaaaaaaaaa"), two = track("bbbbbbbbbbb");
+  strcpy(one.title, "雪 - \"title\"");
+  strcpy(one.album, "Album");
+  strcpy(one.thumbnail, "https://example.com/art");
+  assert(playlist_create(&set, " ", NULL, &a));
+  assert(!playlist_create(&set, "First", &one, &a) && a == 1);
+  assert(playlist_create(&set, "First", NULL, &b));
+  assert(!playlist_create(&set, "Second", NULL, &b) && b == 2);
+  assert(!playlist_add(&set, a, &two));
+  assert(!playlist_add(&set, a, &one));
+  assert(!playlist_move(&set, a, 2, 0));
+  assert(!playlist_remove(&set, a, 1));
+  const Playlist *p = playlist_get_const(&set, a);
+  assert(p && p->count == 2 && !strcmp(p->tracks[0].id, one.id) &&
+         !strcmp(p->tracks[1].id, two.id));
+  assert(playlist_move(&set, a, 2, 0));
+  assert(playlist_remove(&set, a, 2));
+  assert(playlist_rename(&set, a, "Second"));
+  assert(!playlist_rename(&set, a, "Renamed"));
+  assert(!playlist_delete(&set, b));
+  assert(!playlist_create(&set, "Third", NULL, &c) && c == 3);
+  playlist_free(&set);
+  assert(!playlist_load(&set) && set.count == 2);
+  p = playlist_get_const(&set, a);
+  assert(p && p->count == 2 && !strcmp(p->name, "Renamed") &&
+         !strcmp(p->tracks[0].title, one.title) &&
+         !strcmp(p->tracks[0].thumbnail, one.thumbnail));
+  assert(!playlist_get_const(&set, b));
+  assert(set.next_id == 4);
+  assert(!setenv("HOME", "/dev/null", 1));
+  assert(playlist_rename(&set, a, "Failed rename"));
+  assert(!strcmp(playlist_get_const(&set, a)->name, "Renamed"));
+  assert(!setenv("HOME", dir, 1));
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "%s/.cache/ytm/playlists", dir);
+  FILE *f = fopen(path, "w");
+  assert(f && fputs("{", f) >= 0 && !fclose(f));
+  assert(playlist_load(&set) && !set.ready);
+  assert(playlist_create(&set, "Cannot overwrite", NULL, &a));
+  f = fopen(path, "r");
+  assert(f && fgetc(f) == '{' && fgetc(f) == EOF && !fclose(f));
+  playlist_free(&set);
+  const char *files[] = {"/.cache/ytm/playlists", "/.cache/ytm", "/.cache", ""};
+  for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+    snprintf(path, sizeof path, "%s%s", dir, files[i]);
+    assert(!remove(path));
+  }
+  if (old)
+    setenv("HOME", old, 1);
+  else
+    unsetenv("HOME");
+  free(old);
 }

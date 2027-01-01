@@ -3,6 +3,7 @@
 
 #include "dialog.h"
 #include "lyrics.h"
+#include "playlist_ui.h"
 #include "search.h"
 #include "state.h"
 #include "term.h"
@@ -16,13 +17,17 @@ typedef struct {
   size_t count;
 } List;
 
-typedef struct {
+typedef struct App {
   Search search;
   Results saved, local;
   Queue queue;
   Order order;
   Views views;
-  size_t pos[LYRICS + 1];
+  size_t pos[VIEW_COUNT];
+  PlaylistSet playlists;
+  PlaylistId playlist_id;
+  size_t playlist_index;
+  PlaylistDialog playlist_dialog;
   char watch_seed[12];
   bool waiting, help;
   size_t help_top;
@@ -37,6 +42,7 @@ typedef struct {
 List app_view(App *app);
 size_t app_saved_index(const App *app, const Track *t);
 void app_start(App *app, bool start_local);
+bool app_navigate(int key, size_t *index, size_t last, int page);
 void app_input(App *app, int key);
 bool app_poll(App *app);
 void app_checkpoint(App *app, bool force);
