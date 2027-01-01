@@ -115,8 +115,9 @@ static int draw_search_bar(const App *app) {
   char context[1100];
   const CatalogPage *cp = catalog_current(app);
   if (!app->search.editing && app->views.current == CATALOG && cp) {
-    snprintf(context, sizeof context, "%s / %s", cp->result.title,
-             cp->result.subtitle);
+    snprintf(context, sizeof context, "%.511s / %.511s%s%.200s",
+             cp->result.title, cp->result.subtitle,
+             *cp->result.owner ? " / " : "", cp->result.owner);
     text = context;
   }
   const Playlist *pl = app_playlist(app);
@@ -460,7 +461,8 @@ static void draw_footer(const App *app, List v, size_t cur) {
                                {"r", "remove"},   {"p", "next"},
                                {"C", "clear"},    {"Q", "back"}};
   static const Hint browse[] = {
-      {"Enter", "play"}, {"a", "queue"},    {"A", "playlist"}, {"s", "save"},
+      {"Enter", "play"}, {"a", "queue"},    {"A", "playlist"},
+      {"i", "artist"},   {"o", "album"},    {"s", "save"},
       {"p", "next"},     {"d", "download"}, {"Tab", "views"}};
   static const Hint playlists[] = {{"Enter", "open"}, {"i", "import"},
                                    {"c", "create"},   {"u", "refresh"},
@@ -477,6 +479,11 @@ static void draw_footer(const App *app, List v, size_t cur) {
                                         {"i", "artist"},
                                         {"B", "back"},
                                         {"A", "playlist"}};
+  static const Hint album_tracks[] = {{"Enter", "play"},
+                                      {"C", "save album"},
+                                      {"v", "browse"},
+                                      {"B", "back"},
+                                      {"i", "artist"}};
   static const Hint catalog_links[] = {
       {"Enter", "open"}, {"v", "tracks/about"}, {"B", "back"}};
   static const Hint controls[] = {{"/", "find"},    {"Space", "pause"},
@@ -497,6 +504,8 @@ static void draw_footer(const App *app, List v, size_t cur) {
     case CATALOG:
       if (catalog_other)
         HINTS(t, t->rows - 1, catalog_links, &help);
+      else if (cp && cp->kind == BROWSE_ALBUM)
+        HINTS(t, t->rows - 1, album_tracks, &help);
       else
         HINTS(t, t->rows - 1, catalog_tracks, &help);
       break;
@@ -546,6 +555,8 @@ static void draw_help(App *app) {
       {"PLAYLISTS", ""},
       {"A", "Add track to playlist"},
       {"i / I", "Artist / enter artist ID"},
+      {"o / O", "Album / enter album ID"},
+      {"C", "Save album as playlist"},
       {"v", "Tracks / browse / about"},
       {"B / Esc", "Back from catalog"},
       {"c / e", "Create / rename"},

@@ -171,6 +171,15 @@ bool catalog_key(App *app, int key) {
     }
     return true;
   }
+  if (key == 'C' && page->kind == BROWSE_ALBUM) {
+    PlaylistId id = 0;
+    const char *err =
+        playlist_snapshot(&app->playlists, page->result.title, "",
+                          page->result.tracks, page->result.count, &id);
+    snprintf(app->notice, sizeof app->notice, "%s",
+             err ? err : "Album saved as a local playlist");
+    return true;
+  }
   if (key == 'v') {
     page->position[page->mode] = *pos;
     for (int n = 0; n < 3; n++) {

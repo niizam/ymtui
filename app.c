@@ -537,6 +537,19 @@ void app_input(App *app, int c) {
   case 'I':
     playlist_prompt(app, PL_DIALOG_ARTIST, NULL);
     break;
+  case 'o':
+    if (selected && *selected->album_id) {
+      const char *error = app_browse_page(app, BROWSE_ALBUM, selected->album_id,
+                                          NULL, selected->album);
+      if (error)
+        snprintf(app->notice, sizeof app->notice, "%s", error);
+    } else
+      strcpy(app->notice,
+             "Album reference unavailable; O opens an album by ID");
+    break;
+  case 'O':
+    playlist_prompt(app, PL_DIALOG_ALBUM, NULL);
+    break;
   case '?':
     app->help = true;
     app->help_top = 0;
@@ -718,7 +731,14 @@ const char *app_browse_page(App *app, enum BrowseKind kind, const char *id,
                             const char *params, const char *title) {
   if (app->metadata_action != META_NONE || browse_pending())
     return "Metadata request already running";
-  if (!browse_start(kind, id, params))
+  enum BrowseKind request_kind = kind;
+  char album_list[BROWSE_ID_SIZE];
+  if (kind == BROWSE_ALBUM && browse_playlist_id(id, album_list) &&
+      !strncmp(album_list, "OLAK5uy_", 8)) {
+    request_kind = BROWSE_PLAYLIST;
+    id = album_list;
+  }
+  if (!browse_start(request_kind, id, params))
     return "Invalid browse reference or lookup unavailable";
   app->metadata_action = META_VISIT;
   app->metadata_kind = kind;

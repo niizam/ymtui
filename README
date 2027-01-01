@@ -108,3 +108,12 @@ Artist pages
   and the available About metadata. v cycles those panes; Enter opens a
   selected browse link, B/Esc goes back, and Tab returns to the prior view.
   Metadata requests are asynchronous; Esc cancels a pending page lookup.
+
+
+Album playlists
+
+  o opens the selected track's album using its album browse reference.
+  O accepts an MPRE album ID or OLAK5uy_ album playlist URL/ID. Albums in
+  artist pages are also selectable. Album tracks retain server order.
+  C saves the complete loaded album as an editable local playlist, with
+  a unique local name; nothing is changed on YouTube Music.

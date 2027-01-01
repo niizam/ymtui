@@ -1,10 +1,12 @@
 #include "../app.h"
 #include "../ui.h"
 #include <assert.h>
+#include <limits.h>
 #include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static BrowseResult artist(void) {
   BrowseResult result = {0};
@@ -66,6 +68,35 @@ int main(int argc, char **argv) {
     catalog_accept(app, &child, BROWSE_ALBUM, "Synthetic Album");
     assert(app->catalog.depth == 2 &&
            !strcmp(catalog_current(app)->result.title, "Synthetic Album"));
+    char dir[] = "/tmp/ymtui-album-XXXXXX";
+    assert(mkdtemp(dir));
+    const char *old_env = getenv("HOME");
+    char *old = old_env ? strdup(old_env) : NULL;
+    assert(!setenv("HOME", dir, 1) && !playlist_load(&app->playlists));
+    CatalogPage *album = catalog_page(app);
+    album->result.tracks = calloc(1, sizeof *album->result.tracks);
+    album->result.count = 1;
+    assert(album->result.tracks);
+    strcpy(album->result.tracks[0].id, "seed0000003");
+    strcpy(album->result.tracks[0].title, "Synthetic album track");
+    assert(catalog_key(app, 'C') && app->playlists.count == 1 &&
+           app->playlists.items[0].count == 1 &&
+           !*app->playlists.items[0].source);
+    playlist_free(&app->playlists);
+    assert(!playlist_load(&app->playlists) && app->playlists.count == 1);
+    playlist_free(&app->playlists);
+    const char *files[] = {"/.cache/ytm/playlists", "/.cache/ytm", "/.cache",
+                           ""};
+    char path[PATH_MAX];
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+      snprintf(path, sizeof path, "%s%s", dir, files[i]);
+      assert(!remove(path));
+    }
+    if (old)
+      setenv("HOME", old, 1);
+    else
+      unsetenv("HOME");
+    free(old);
     assert(catalog_key(app, 27) && app->catalog.depth == 1 &&
            app->pos[CATALOG] == 1);
     assert(catalog_key(app, 27) && app->views.current == SAVED &&

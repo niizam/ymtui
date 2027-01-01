@@ -102,7 +102,8 @@ static bool edit_input(PlaylistDialog *d, int key) {
   default:
     if (key >= 32 && key < 256) {
       size_t capacity =
-          (d->mode == PL_DIALOG_IMPORT || d->mode == PL_DIALOG_ARTIST)
+          (d->mode == PL_DIALOG_IMPORT || d->mode == PL_DIALOG_ARTIST ||
+           d->mode == PL_DIALOG_ALBUM)
               ? sizeof d->input
               : PLAYLIST_NAME_SIZE;
       if (n + 1 >= capacity) {
@@ -165,14 +166,18 @@ bool playlist_dialog_key(App *app, int key) {
       notice(app, NULL, "Added to playlist");
     break;
   case PL_DIALOG_ARTIST:
+  case PL_DIALOG_ALBUM:
   case PL_DIALOG_IMPORT:
     if (!enter) {
       edit_input(d, key);
       return true;
     }
-    error = d->mode == PL_DIALOG_ARTIST
-                ? app_browse_page(app, BROWSE_ARTIST, d->input, NULL, NULL)
-                : app_import_playlist(app, d->input);
+    if (d->mode == PL_DIALOG_IMPORT)
+      error = app_import_playlist(app, d->input);
+    else
+      error = app_browse_page(
+          app, d->mode == PL_DIALOG_ARTIST ? BROWSE_ARTIST : BROWSE_ALBUM,
+          d->input, NULL, NULL);
     break;
   case PL_DIALOG_CREATE:
   case PL_DIALOG_CREATE_ADD:
@@ -388,6 +393,7 @@ void playlist_dialog_draw(const App *app) {
   bool edit = !choose && !erase;
   bool importing = d->mode == PL_DIALOG_IMPORT;
   bool artist = d->mode == PL_DIALOG_ARTIST;
+  bool album = d->mode == PL_DIALOG_ALBUM;
   const char *title = choose                            ? "ADD TO PLAYLIST"
                       : erase                           ? "DELETE PLAYLIST?"
                       : d->mode == PL_DIALOG_RENAME     ? "RENAME PLAYLIST"
@@ -397,6 +403,8 @@ void playlist_dialog_draw(const App *app) {
     title = "IMPORT YOUTUBE PLAYLIST";
   else if (artist)
     title = "OPEN ARTIST";
+  else if (album)
+    title = "OPEN ALBUM";
   size_t first = d->choice / 4 * 4;
   int caret = left + 2;
   for (int row = 0; row < 9; row++) {
@@ -433,6 +441,8 @@ void playlist_dialog_draw(const App *app) {
         label = importing ? "YouTube playlist URL or list ID"
                 : artist  ? "Channel ID, @handle or artist URL"
                           : "Name";
+      if (row == 3 && album)
+        label = "Album browse ID or album playlist URL";
       if (row == 2 && d->mode == PL_DIALOG_CREATE_ADD)
         label = d->track.title;
       if (row == 6)
@@ -446,6 +456,8 @@ void playlist_dialog_draw(const App *app) {
                 : importing ? "Enter Import   Esc Cancel"
                 : artist    ? "Enter Open   Esc Cancel"
                             : "Enter Save   Esc Cancel";
+      if (row == 7 && album)
+        label = "Enter Open   Esc Cancel";
       term_fit(t, label, w - 4);
     }
     term_style(t, TERM_PANEL);
