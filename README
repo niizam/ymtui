@@ -115,7 +115,9 @@ Artist pages
 
   i opens the selected track's artist when a browse ID is available.
   I opens an artist by channel ID, @handle or supported artist URL.
-  The artist page displays tracks, albums/releases, more-section links
+  The artist page follows the Top Songs Show all endpoint and loads every
+  continuation page when available, preserving the artist header and links.
+  It displays tracks, albums/releases, more-section links
   and the available About metadata. v cycles those panes; Enter opens a
   selected browse link, B/Esc goes back, and Tab returns to the prior view.
   Metadata requests are asynchronous; Esc cancels a pending page lookup.

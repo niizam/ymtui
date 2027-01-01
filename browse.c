@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define MUSIC "https://music.youtube.com"
 #define CLIENT_VERSION "1.20261213.16.00"
@@ -423,6 +424,38 @@ static void header_text(BrowseResult *out, Json *header) {
             sizeof out->subtitle);
 }
 
+static bool top_songs_title(const char *title) {
+  return !strcasecmp(title, "Top songs") || !strcasecmp(title, "Songs");
+}
+
+const BrowseLink *browse_artist_top_songs(const BrowseResult *artist) {
+  for (size_t i = 0; i < artist->link_count; i++) {
+    const BrowseLink *link = &artist->links[i];
+    if (link->kind == BROWSE_SECTION && top_songs_title(link->section) &&
+        browse_id_valid(link->id, "VL"))
+      return link;
+  }
+  return NULL;
+}
+
+/* Replace the inline preview, not the artist header, section links or ID.
+ * The expansion owns its own pagination target and header. */
+void browse_artist_complete(BrowseResult *artist, BrowseResult *songs) {
+  free(artist->tracks);
+  artist->tracks = songs->tracks;
+  artist->count = songs->count;
+  artist->track_capacity = songs->track_capacity;
+  songs->tracks = NULL;
+  songs->count = songs->track_capacity = 0;
+  for (size_t i = 0; i < artist->count; i++) {
+    Track *t = &artist->tracks[i];
+    if (!*t->artist_id && !strcmp(t->artists, artist->title) &&
+        browse_id_valid(artist->id, "UC"))
+      strcpy(t->artist_id, artist->id);
+  }
+  browse_free(songs);
+}
+
 static bool parse_initial(BrowseResult *out, enum BrowseKind kind, Json *root,
                           char token[BROWSE_TOKEN_SIZE]) {
   Json *contents = get(root, "contents");
@@ -452,6 +485,20 @@ static bool parse_initial(BrowseResult *out, enum BrowseKind kind, Json *root,
   if (!is_array(items))
     return fail(out, "Unexpected browse response");
 
+  Json *artist_shelf = NULL;
+  if (kind == BROWSE_ARTIST) {
+    for (size_t i = 0; i < length(items); i++) {
+      Json *sec = at(items, i), *shelf = get(sec, "musicShelfRenderer");
+      if (!shelf)
+        shelf = get(sec, "musicPlaylistShelfRenderer");
+      char title[128] = "";
+      text_of(get(shelf, "title"), title, sizeof title);
+      if (shelf && top_songs_title(title)) {
+        artist_shelf = shelf;
+        break;
+      }
+    }
+  }
   bool found = false;
   for (size_t i = 0; i < length(items); i++) {
     Json *sec = at(items, i);
@@ -467,13 +514,15 @@ static bool parse_initial(BrowseResult *out, enum BrowseKind kind, Json *root,
       const char *target = str(shelf, "targetId");
       if (!*target)
         target = str(shelf, "playlistId");
-      if (*target && !found) {
+      bool tracks = kind != BROWSE_ARTIST || shelf == artist_shelf;
+      if (*target && tracks && (kind == BROWSE_ARTIST || !found)) {
         if (strlen(target) >= sizeof out->target)
           return fail(out, "Browse target too long");
         strcpy(out->target, target);
       }
       if (!parse_container(out, kind, shelf, false, section,
-                           kind != BROWSE_PLAYLIST, true, token))
+                           kind != BROWSE_PLAYLIST, tracks,
+                           tracks ? token : NULL))
         return false;
       if (kind == BROWSE_ARTIST) {
         text_of(get(shelf, "bottomText"), label, sizeof label);
@@ -492,11 +541,10 @@ static bool parse_initial(BrowseResult *out, enum BrowseKind kind, Json *root,
           get(get(carousel, "header"), "musicCarouselShelfBasicHeaderRenderer");
       char section[128] = "", label[128] = "";
       text_of(get(head, "title"), section, sizeof section);
-      /* Album carousels are recommendations, not album track contents.
-       * Artist carousels are inline items; their More endpoints are explicit.
-       */
-      if (!parse_container(out, kind, carousel, false, section, true,
-                           kind == BROWSE_ARTIST, NULL))
+      /* Videos and live performances have separate More endpoints. Never
+       * mix their inline preview tracks into the artist's Top Songs. */
+      if (!parse_container(out, kind, carousel, false, section, true, false,
+                           NULL))
         return false;
       Json *button = get(get(head, "moreContentButton"), "buttonRenderer");
       text_of(get(button, "text"), label, sizeof label);
@@ -567,10 +615,10 @@ typedef struct {
   CURL *easy;
   struct curl_slist *headers;
   HttpBuffer response;
-  BrowseResult result;
+  BrowseResult result, top_songs;
   enum BrowseKind kind;
   size_t pages;
-  bool resolving;
+  bool resolving, expanding_top_songs;
   char seen[BROWSE_MAX_PAGES][BROWSE_TOKEN_SIZE];
 } BrowseRequest;
 
@@ -594,6 +642,7 @@ void browse_cancel(void) {
     curl_multi_cleanup(req.multi);
   curl_slist_free_all(req.headers);
   browse_free(&req.result);
+  browse_free(&req.top_songs);
   req = (BrowseRequest){0};
 }
 
@@ -755,12 +804,36 @@ bool browse_poll(BrowseResult *out) {
     return done(out);
   }
   char token[BROWSE_TOKEN_SIZE];
-  if (!browse_parse_page(req.kind, &req.result, data, req.pages != 0, token))
+  BrowseResult *page = req.expanding_top_songs ? &req.top_songs : &req.result;
+  enum BrowseKind kind = req.expanding_top_songs ? BROWSE_SECTION : req.kind;
+  if (!browse_parse_page(kind, page, data, req.pages != 0, token)) {
+    if (req.expanding_top_songs)
+      snprintf(req.result.error, sizeof req.result.error, "Top Songs: %.240s",
+               page->error);
     return done(out);
+  }
   clear_page();
   req.pages++;
-  if (!*token)
+  if (req.kind == BROWSE_ARTIST && !req.expanding_top_songs) {
+    const BrowseLink *top = browse_artist_top_songs(&req.result);
+    if (top) {
+      /* Follow the server-provided Show all endpoint, with its opaque params.
+       * Use a fresh continuation stream; do not append to the root preview. */
+      req.expanding_top_songs = true;
+      req.pages = 0;
+      strcpy(req.top_songs.id, top->id);
+      if (!start_page("browseId", top->id, top->params, false)) {
+        fail(&req.result, "Cannot start Top Songs lookup");
+        return done(out);
+      }
+      return false;
+    }
+  }
+  if (!*token) {
+    if (req.expanding_top_songs)
+      browse_artist_complete(&req.result, &req.top_songs);
     return done(out);
+  }
   if (req.pages >= BROWSE_MAX_PAGES) {
     fail(&req.result, "Browse page limit exceeded");
     return done(out);

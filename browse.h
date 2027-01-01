@@ -51,6 +51,11 @@ bool browse_poll(BrowseResult *out);
 void browse_cancel(void);
 void browse_free(BrowseResult *out);
 
+/* Artist root pages contain only a preview. The dynamically advertised
+ * Top Songs expansion is a separate, paginated section. */
+const BrowseLink *browse_artist_top_songs(const BrowseResult *artist);
+void browse_artist_complete(BrowseResult *artist, BrowseResult *songs);
+
 /* Parse one synthetic or server metadata page; append continuation items
  * in source order, including duplicate video IDs. The token is the track
  * shelf continuation ONLY, not the related section continuation. Caller

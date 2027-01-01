@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <curl/curl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define TXT(s) "{\"runs\":[{\"text\":\"" s "\"}]}"
@@ -269,6 +270,93 @@ static void artist_tests(void) {
   browse_free(&r);
 }
 
+
+/* The documented root has a small inline preview, separate video/live
+ * sections and a Show all browse ID with opaque params. Top Songs then
+ * contains a 100 + 50 item continuation sequence. Use synthetic metadata. */
+static void artist_full_songs_tests(void) {
+  static const char root[] =
+      "{\"header\":{\"musicImmersiveHeaderRenderer\":{\"title\":" TXT("Fixture artist")
+      ",\"description\":" TXT("Synthetic biography") "}},\"contents\":{"
+      "\"singleColumnBrowseResultsRenderer\":{" TABS(
+          "{\"musicShelfRenderer\":{\"title\":" TXT("Top songs")
+          ",\"bottomText\":" TXT("Show all")
+          ",\"bottomEndpoint\":{\"browseEndpoint\":{\"browseId\":\"VLOLAK5uy_fixture\","
+          "\"params\":\"ggMCCAI%3D\"}},\"contents\":[" TRACK("preview0001","Inline preview") "]}},"
+          CAROUSEL("Videos", MORE("VLPLvideos"),
+                    "{\"musicTwoRowItemRenderer\":{\"title\":" TXT("Video preview")
+                    ",\"navigationEndpoint\":{\"watchEndpoint\":{\"videoId\":\"video000001\"}}}}")
+          "," CAROUSEL("Albums", MORE("MPADUCsynthetic_artist"),
+                       TWO("MPREb_fixture","Fixture album","2026"))) "}}}";
+  BrowseResult artist = {0}, songs = {0};
+  strcpy(artist.id, "UCsynthetic_artist");
+  char token[BROWSE_TOKEN_SIZE];
+  assert(browse_parse_page(BROWSE_ARTIST, &artist, root, false, token));
+  assert(!*token && artist.count == 1 && !strcmp(artist.tracks[0].id,"preview0001"));
+  assert(artist.link_count == 4);
+  const BrowseLink *top = browse_artist_top_songs(&artist);
+  assert(top && !strcmp(top->id,"VLOLAK5uy_fixture") &&
+         !strcmp(top->params,"ggMCCAI%3D"));
+  strcpy(songs.id, top->id);
+  char *response = malloc(256 * 1024);
+  assert(response);
+  const size_t capacity = 256 * 1024;
+  size_t n = (size_t)snprintf(response, capacity,
+      "{\"header\":{\"musicHeaderRenderer\":{\"title\":" TXT("Top songs") "}},"
+      "\"contents\":{\"singleColumnBrowseResultsRenderer\":{\"tabs\":[{"
+      "\"tabRenderer\":{\"content\":{\"sectionListRenderer\":{\"contents\":[{"
+      "\"musicPlaylistShelfRenderer\":{\"targetId\":\"OLAK5uy_fixture\",\"contents\":[");
+  for (unsigned i = 0; i < 100; i++) {
+    char id[12];
+    snprintf(id, sizeof id, "top%08u", i);
+    int written = snprintf(response+n, capacity-n, "%s" TRACK("%s","Top %u"),
+                           i ? "," : "", id,i);
+    assert(written > 0 && (size_t)written < capacity-n);
+    n += (size_t)written;
+  }
+  int written = snprintf(response+n, capacity-n,
+                         "," CONT("opaque-next%%3D") "]}}]}}}}]}}}");
+  assert(written > 0 && (size_t)written < capacity-n);
+  assert(browse_parse_page(BROWSE_SECTION,&songs,response,false,token));
+  assert(songs.count == 100 && !strcmp(token,"opaque-next%3D"));
+  n = (size_t)snprintf(response, capacity,
+      "{\"onResponseReceivedActions\":[{\"appendContinuationItemsAction\":{"
+      "\"targetId\":\"OLAK5uy_fixture\",\"continuationItems\":[");
+  for (unsigned i = 100; i < 150; i++) {
+    char id[12];
+    snprintf(id, sizeof id, "top%08u",i);
+    written = snprintf(response+n,capacity-n,"%s" TRACK("%s","Top %u"),
+                       i == 100 ? "" : ",",id,i);
+    assert(written > 0 && (size_t)written < capacity-n);
+    n += (size_t)written;
+  }
+  snprintf(response+n,capacity-n,"]}}]}");
+  assert(browse_parse_page(BROWSE_SECTION,&songs,response,true,token));
+  assert(songs.count == 150 && !*token);
+  browse_artist_complete(&artist,&songs);
+  assert(artist.count == 150 && artist.link_count == 4 && !songs.tracks);
+  assert(!strcmp(artist.id,"UCsynthetic_artist") &&
+         !strcmp(artist.title,"Fixture artist") &&
+         !strcmp(artist.description,"Synthetic biography"));
+  for (unsigned i = 0; i < 150; i++) {
+    char id[12];
+    snprintf(id, sizeof id,"top%08u",i);
+    assert(!strcmp(artist.tracks[i].id,id));
+  }
+  assert(browse_artist_top_songs(&artist));
+  browse_free(&artist);
+  free(response);
+
+  static const char small[] =
+      "{\"header\":{\"musicImmersiveHeaderRenderer\":{\"title\":" TXT("Small artist")
+      "}},\"contents\":{\"singleColumnBrowseResultsRenderer\":{" TABS(
+          "{\"musicShelfRenderer\":{\"title\":" TXT("Top songs")
+          ",\"contents\":[" TRACK("preview0001","Single song") "]}}") "}}}";
+  assert(browse_parse_page(BROWSE_ARTIST,&artist,small,false,token));
+  assert(artist.count == 1 && !browse_artist_top_songs(&artist));
+  browse_free(&artist);
+}
+
 static void album_tests(void) {
   static const char album[] =
       "{\"contents\":{\"twoColumnBrowseResultsRenderer\":{" TABS(HEADER(
@@ -303,6 +391,7 @@ int main(void) {
   url_tests();
   playlist_tests();
   artist_tests();
+  artist_full_songs_tests();
   album_tests();
   /* Start/cancel without pumping a handle: no network request is made. */
   assert(curl_global_init(CURL_GLOBAL_DEFAULT) == CURLE_OK);
