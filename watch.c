@@ -131,6 +131,9 @@ void parse_watch_queue(WatchList *out, const char *data, bool continuation) {
     }
     runs_text(get(v, "lengthText"), t->duration, sizeof t->duration);
     thumbnail(t, get(v, "thumbnail"));
+    track_browse_text(t, get(v, "shortBylineText"));
+    track_browse_text(t, get(v, "longBylineText"));
+    track_browse_menu(t, v);
     track_defaults(t);
   }
   json_free(&doc);
@@ -206,6 +209,7 @@ void parse_related(WatchList *out, const char *data) {
               "text"),
           t->album, sizeof t->album);
       thumbnail(t, get(row, "thumbnail"));
+      track_browse_columns(t, row);
       track_defaults(t);
     }
     break;

@@ -68,7 +68,9 @@ static bool finish_record(FILE *stream, const Track *t) {
                 {"artists", t->artists},
                 {"album", t->album},
                 {"duration", t->duration},
-                {"thumbnail", t->thumbnail}};
+                {"thumbnail", t->thumbnail},
+                {"artist_id", t->artist_id},
+                {"album_id", t->album_id}};
   for (size_t i = 0; i < sizeof fields / sizeof *fields; i++) {
     char *value = json_quote(fields[i].text);
     if (!value)
@@ -114,6 +116,10 @@ static void read_track(Json *j, Track *t) {
   snprintf(t->album, sizeof t->album, "%s", str(j, "album"));
   snprintf(t->duration, sizeof t->duration, "%s", str(j, "duration"));
   snprintf(t->thumbnail, sizeof t->thumbnail, "%s", str(j, "thumbnail"));
+  if (browse_id_valid(str(j, "artist_id"), "UC"))
+    strcpy(t->artist_id, str(j, "artist_id"));
+  if (browse_id_valid(str(j, "album_id"), "MPRE"))
+    strcpy(t->album_id, str(j, "album_id"));
 }
 
 bool session_load(Session *session) {

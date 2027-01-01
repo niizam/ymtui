@@ -56,6 +56,7 @@ static void parse_track(Results *out, Json *row) {
     else if (group == 0)
       append(t->artists, sizeof t->artists, s);
   }
+  track_browse_columns(t, row);
   track_defaults(t);
 }
 void parse_results(Results *out, const char *data) {
