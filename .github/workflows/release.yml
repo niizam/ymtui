@@ -1,0 +1,136 @@
+name: Linux packages
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (leave empty to build the selected branch)
+        type: string
+        required: false
+      publish:
+        description: Publish the packages to the supplied release tag
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      revision: ${{ steps.release.outputs.revision }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      publish: ${{ steps.release.outputs.publish }}
+    steps:
+      - name: Resolve target revision
+        id: release
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          tag=''
+          publish=false
+          revision="$GITHUB_SHA"
+          version=0.0.0
+          if [[ "$EVENT" == push && "$REF_TYPE" == tag ]]; then
+            tag="$REF_NAME"
+            publish=true
+          elif [[ "$EVENT" == workflow_dispatch ]]; then
+            tag="$INPUT_TAG"
+            publish="${INPUT_PUBLISH:-false}"
+          fi
+          if [[ -n "$tag" ]]; then
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="${tag#v}"
+            refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}")
+            revision=$(printf '%s\n' "$refs" | tail -n 1 | cut -f1)
+            [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          elif [[ "$publish" == true ]]; then
+            echo 'Publishing requires an existing vMAJOR.MINOR.PATCH tag' >&2
+            exit 1
+          fi
+          printf 'revision=%s\nversion=%s\ntag=%s\npublish=%s\n' "$revision" "$version" "$tag" "$publish" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: debian
+            image: debian:12
+          - target: arch
+            image: archlinux:base
+          - target: fedora
+            image: fedora:44
+          - target: musl
+            image: alpine:3.23
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: ci
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.revision }}
+          path: source
+          persist-credentials: false
+      - name: Build and verify package
+        env:
+          TARGET: ${{ matrix.target }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          mkdir -p dist
+          docker run --rm \
+            -v "$PWD/source:/source:ro" -v "$PWD/ci:/ci:ro" -v "$PWD/dist:/out" \
+            "$IMAGE" sh /ci/packaging/build-package.sh "$TARGET" "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ymtui-${{ matrix.target }}-x86_64
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ymtui-*
+          merge-multiple: true
+          path: dist
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          REVISION: ${{ needs.prepare.outputs.revision }}
+        run: |
+          set -euo pipefail
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          [[ "$(printf '%s\n' "$refs" | tail -n 1 | cut -f1)" == "$REVISION" ]]
+          cd dist
+          sha256sum *.deb *.pkg.tar.zst *.rpm *.tar.gz > SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" ./* --verify-tag --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+          fi

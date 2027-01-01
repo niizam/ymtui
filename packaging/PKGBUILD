@@ -1,0 +1,28 @@
+pkgname=ymtui
+pkgver=0.0.0
+pkgrel=1
+pkgdesc='Unofficial YouTube Music terminal client'
+arch=('x86_64')
+url='https://github.com/niizam/ymtui'
+license=('MIT')
+depends=('curl' 'opus' 'alsa-lib' 'ca-certificates')
+optdepends=('libpulse: PulseAudio playback' 'jack2: JACK playback' 'dbus: desktop integration')
+makedepends=('gcc' 'make')
+source=("ymtui-${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "ymtui-${pkgver}"
+  make CC=cc
+}
+check() {
+  cd "ymtui-${pkgver}"
+  make CC=cc check
+  ./ymtui --help
+}
+package() {
+  cd "ymtui-${pkgver}"
+  make PREFIX=/usr DESTDIR="$pkgdir" install
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README "$pkgdir/usr/share/doc/$pkgname/README"
+}
