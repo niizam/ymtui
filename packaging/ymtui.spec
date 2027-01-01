@@ -22,10 +22,10 @@ Search and play YouTube Music in a terminal.
 %autosetup
 
 %build
-%make_build CC=cc
+%make_build CC=cc CFLAGS="%{build_cflags} -fPIE" LDFLAGS="%{build_ldflags}"
 
 %check
-%make_build CC=cc check
+%make_build CC=cc CFLAGS="%{build_cflags} -fPIE" LDFLAGS="%{build_ldflags}" check
 ./ymtui --help
 
 %install
@@ -35,3 +35,7 @@ Search and play YouTube Music in a terminal.
 %license LICENSE
 %doc README
 %{_bindir}/ymtui
+
+%changelog
+* Thu Dec 31 2026 niizam <nizam.aug@gmail.com> - %{version}-1
+- Initial Fedora package.

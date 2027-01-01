@@ -9,7 +9,7 @@ cd /tmp/ymtui-build
 case "$kind" in
   debian)
     apt-get update
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc make libcurl4-openssl-dev libopus-dev ca-certificates file binutils dpkg-dev
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev make libcurl4-openssl-dev libopus-dev ca-certificates file binutils dpkg-dev
     make CC=cc -j"$(nproc)"; make CC=cc check; ./ymtui --help
     mkdir -p debroot/DEBIAN
     make DESTDIR="$PWD/debroot" PREFIX=/usr install
@@ -29,6 +29,8 @@ Description: Unofficial YouTube Music terminal client
 CONTROL
     dpkg-deb --root-owner-group --build debroot "/out/ymtui_${version}-1_debian12_amd64.deb"
     dpkg-deb --info /out/*.deb
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends /out/*.deb
+    /usr/bin/ymtui --help
     ;;
   arch)
     pacman -Syu --noconfirm --needed base-devel curl opus alsa-lib ca-certificates
@@ -41,6 +43,8 @@ CONTROL
     su builder -s /bin/sh -c 'cd /home/builder/pkg && makepkg --noconfirm --clean --cleanbuild'
     cp /home/builder/pkg/*.pkg.tar.zst /out/
     pacman -Qip /out/*.pkg.tar.zst
+    pacman -U --noconfirm /out/*.pkg.tar.zst
+    /usr/bin/ymtui --help
     ;;
   fedora)
     dnf -y install gcc make libcurl-devel opus-devel rpm-build tar gzip ca-certificates
@@ -50,6 +54,8 @@ CONTROL
     rpmbuild -bb --define '_topdir /tmp/rpmbuild' --define "ymtui_version $version" /tmp/rpmbuild/SPECS/ymtui.spec
     cp /tmp/rpmbuild/RPMS/x86_64/ymtui-*.rpm /out/
     rpm -qip /out/*.rpm
+    dnf -y --setopt=install_weak_deps=False install /out/*.rpm
+    /usr/bin/ymtui --help
     ;;
   musl)
     exec sh /ci/packaging/build-musl.sh "$version"
